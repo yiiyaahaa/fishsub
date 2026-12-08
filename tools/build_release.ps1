@@ -32,6 +32,11 @@ New-Item -ItemType Directory -Path $stage -Force | Out-Null
 # 1. 源码与文档以仓库为准
 Copy-Item (Join-Path $repo "src\*")                 $stage -Recurse -Force
 Copy-Item (Join-Path $repo "使用说明.txt")          $stage -Force
+# 台名中文映射 / 曲名→台对照：没有这两个，电台名会退回英文
+foreach ($js in @("stations_zh.json", "song_station_web.json")) {
+    $p = Join-Path $Src $js
+    if (Test-Path $p) { Copy-Item $p $stage -Force } else { Write-Warning "缺 $js（电台中文名会失效）" }
+}
 Copy-Item (Join-Path $repo "LICENSE")               $stage -Force
 Copy-Item (Join-Path $repo "README.md")             $stage -Force
 # 架构文档不进发行包
