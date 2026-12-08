@@ -1455,10 +1455,9 @@ class Bar:
         _s = self.s() * float(self.cfg['scale'])
         self.cfg['x'] = max(0, int(self.win.winfo_x()))
         self.cfg['y'] = max(0, int(self.win.winfo_y()))
-        # 存的是「整条设计宽度」，不是收紧后的实际宽度：
-        # 用 winfo_width 会把每次拖动的收紧结果写回去，宽度越拖越窄、scale 越滚越大
-        if _s > 0:
-            self.cfg['w'] = int(round(max(200, int(getattr(self, 'full_w', self.win.winfo_width()))) / _s))
+        # 拖动只改位置：不把窗口宽度写回 cfg['w']。
+        # 写回去会两头坏：存收紧后的宽度 → 越拖越窄；存整条设计宽度 → 和 x 的参照系
+        # 不一致，右对齐/居中的条一松手就往左跳（警情面板最明显）。宽度只由滚轮改 scale 决定。
         self.cfg['placed'] = True
         try:
             bottom = self.win.winfo_y() + self.win.winfo_height()
