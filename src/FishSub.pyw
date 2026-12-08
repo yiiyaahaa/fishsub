@@ -1451,9 +1451,10 @@ class Bar:
         _s = self.s() * float(self.cfg['scale'])
         self.cfg['x'] = max(0, int(self.win.winfo_x()))
         self.cfg['y'] = max(0, int(self.win.winfo_y()))
-        # 存的宽度换成 cfg['w'] 的基准值，下次 layout 乘同样的系数就还原成这个框
+        # 存的是「整条设计宽度」，不是收紧后的实际宽度：
+        # 用 winfo_width 会把每次拖动的收紧结果写回去，宽度越拖越窄、scale 越滚越大
         if _s > 0:
-            self.cfg['w'] = int(round(max(200, int(self.win.winfo_width())) / _s))
+            self.cfg['w'] = int(round(max(200, int(getattr(self, 'full_w', self.win.winfo_width()))) / _s))
         self.cfg['placed'] = True
         try:
             bottom = self.win.winfo_y() + self.win.winfo_height()
