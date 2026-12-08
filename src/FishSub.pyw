@@ -555,6 +555,10 @@ def save_conf(conf, keys=None):
                     for kk in ('color', 'anchor'):
                         if kk in dv:
                             bv[kk] = dv.get(kk) or ''
+        # gta 路径只有启动器写（选 GTA 启动程序），主程序内存里那份是旧的，
+        # 任何一次 save_conf(conf) 都会把它覆盖回空 —— 这里以磁盘为准。
+        if isinstance(disk, dict) and 'gta' in disk:
+            conf['gta'] = disk.get('gta') or ''
         if keys:
             if isinstance(disk, dict):
                 _merge_in(conf, disk, set(keys))
