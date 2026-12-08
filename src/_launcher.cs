@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Drawing;
 using System.Management;
 using System.Runtime.InteropServices;
@@ -62,8 +63,19 @@ class FishSubLauncher : Form
         here = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
         pyw = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
               + @"\Programs\Python\Python312\pythonw.exe";
+        // 系统没装 Python 就用包里自带的那份（runtime 目录随包发）
+        if (!File.Exists(pyw))
+        {
+            string rp = Path.Combine(here, @"runtime\pythonw.exe");
+            if (File.Exists(rp)) pyw = rp;
+        }
         python = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
               + @"\Programs\Python\Python312\python.exe";
+        if (!File.Exists(python))
+        {
+            string rp = Path.Combine(here, @"runtime\python.exe");
+            if (File.Exists(rp)) python = rp;
+        }
 
         Text = "FishSub 启动器";
         AutoScaleMode = AutoScaleMode.None;   // 坐标我们自己按 K 乘，不让 WinForms 再算一遍
