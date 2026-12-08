@@ -57,12 +57,15 @@ if (Test-Path $exe) {
 }
 
 # 4. 清掉个人痕迹
-foreach ($junk in @("config.json", "launcher.log", "fishsub.log", "stop.flag", "_md5.txt",
+foreach ($junk in @("launcher.log", "fishsub.log", "stop.flag", "_md5.txt",
                     "stations_zh.json.bak", "song_station_web.json.bak")) {
     Remove-Item (Join-Path $stage $junk) -Force -ErrorAction SilentlyContinue
 }
 # 附一份默认配置，方便对不上时对照
 "{}" | Set-Content -Path (Join-Path $stage "config.default.json") -Encoding UTF8
+# 首发带一份干净的 config.json（不含个人信息）：别人的默认位置跟你调好的一致，第一次打开就整齐
+$cfgSrc = Join-Path $Src "config.json"
+if (Test-Path $cfgSrc) { Copy-Item $cfgSrc (Join-Path $stage "config.json") -Force }
 
 # 5. 打包
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
