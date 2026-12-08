@@ -1,0 +1,112 @@
+# FishSub
+
+给 **GTA6（Veyra 本地化版）** 用的实时中文字幕工具：电台对白、歌词、路人闲聊、警情通报、电台名，五条字幕叠在游戏画面上。
+
+不装模组、不改游戏文件、不动存档，也不碰联机。原理是抓系统回环音频（loopback），把游戏正在放的声音送去识别，再把中文叠回屏幕上。
+
+> 目前只在 Veyra 本地化版验证过；其他版本能听到声音、库里有对应台词，理论上都能用。
+
+---
+
+## 特性
+
+- **五类字幕独立开关**：歌词 / 电台 / 路人 / 电台名 / 警情面板，各自可关、可单独缩放、单独调色
+- **一条一个窗口**：每条字幕独立摆放，Ctrl+F1 里拖动、滚轮缩放，Esc 存盘
+- **歌词四行式**：歌名·歌手 / 上一句 / 当前句（高亮）/ 原文 + 下一句
+- **警情面板**：状态头、外观与载具、单位部署、最后位置与威胁，最多六行
+- **台标自动认**：念出台名就把「这首歌属于哪个台」记下来，下一首同曲也能反查
+- **声道自动跟随**：默认跟着系统播放设备走；设备静音或抓不到声音时自动换一路，并记日志
+- **资源按需下载**：启动器里逐项自检，缺哪个点【下载】，边下边显示百分比，自动解压到位
+- **完全本地**：识别引擎在本机跑，字幕不上传
+
+## 安装
+
+1. 到 [Releases](../../releases) 下载 `FishSub-v*-win64.zip`（含运行时，**不含字幕数据库**）
+2. 解压到任意目录，**保持层级**：`FishSub启动器.exe`、`runtime\`、`app\`、`libs\`、`GameSub\` 都在同一层
+3. 双击 `FishSub启动器.exe` → 点「启动」→ 状态变成「● 运行中」
+4. 进游戏，字幕就出来了
+5. 第一次用：游戏里按 `Ctrl+F1`，把五条字幕拖到合适位置，滚轮缩放，`Esc` 保存
+
+想省一步：在启动器里指定 GTA 的启动程序（exe / bat / cmd / lnk），之后点「▶ 启动 GTA」会先起字幕再起游戏。
+
+## 快捷键
+
+| 按键 | 作用 |
+|---|---|
+| `Ctrl+F1` | 编辑布局（拖动 / 滚轮缩放 / Esc 存盘） |
+| `Ctrl+F2` | 显示或收起启动器 |
+| `Ctrl+F3` | 隐藏 / 显示全部字幕 |
+| `Ctrl+Alt+↑↓` | 整体字号微调 |
+
+## 资源包
+
+字幕数据来自上游 [Veyra-LocalizationPlus](https://github.com/liusihang/Veyra-LocalizationPlus/releases) 的四套库：
+
+| 包 | 内容 | 体积 |
+|---|---|---|
+| music | 歌词 | ~50 MB |
+| radio | 电台对白 + 台标 | ~36 MB |
+| npc | 路人闲聊 | ~83 MB |
+| police | 警情通报 | ~2.0 GB |
+
+- 四个包相互独立：装一个用一条，装几个用几个。
+- **发行包不带数据库**（police 一套就 2 GB，塞不进单个 Release 资产）。第一次打开启动器，「资源」那行会显示 ✗，点旁边的【下载】即可，程序自己取上游最新版并解压到位。
+- 直连 GitHub 不通时会自动尝试公共镜像。
+- 只想先试听感：装 music 或 radio（36–50 MB）就够；police 最大，建议单独放最后下。
+
+## 目录结构
+
+```
+FishSub启动器.exe    启动器（.NET Framework 4.x）
+FishSub.pyw          主程序：音频抓取、事件解析、字幕调度
+_overlay.py          全屏叠字（GDI 光栅化 → 分层窗口）
+_conf.py             配置读写（启动器与主程序共用的 JSON 桥）
+_packs.py            资源自检
+runtime\             内置 Python 3.12（引擎用）
+app\gamesub\         识别引擎（上游）
+libs\                引擎依赖
+GameSub\             资源包：resources.json + radio\ music\ npc\ police\
+config.json          位置 / 字号 / 颜色 / 停留时长
+```
+
+## 从源码跑
+
+主程序是纯 Python，只依赖标准库 + `numpy`、Pillow：
+
+```bash
+python FishSub.pyw            # 需要系统播放设备可回环
+```
+
+启动器是单个 C# 文件，用 .NET Framework 自带编译器就能出：
+
+```powershell
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /target:winexe `
+  /win32manifest:src\_launcher.manifest /win32icon:src\fishsub.ico `
+  /out:FishSub启动器.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll `
+  /r:System.Management.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll `
+  /r:System.Net.Http.dll src\_launcher.cs
+```
+
+想自己打完整包：`powershell -File tools\build_release.ps1`（需要一份已装好资源的目录，默认读 `E:\fishsub正式版`）。
+
+## 常见问题
+
+**完全看不到字幕** —— 启动器是不是「● 运行中」；资源那行有没有 ✗；游戏是否在前台（默认只在游戏窗口激活时显示）。
+
+**有字幕但一直是空的** —— 字幕靠系统回环录音，游戏声音必须走默认播放设备。游戏单独指定了输出设备（比如游戏里选了耳机、系统默认是显示器）就抓不到；把系统默认设备改到实际在用的那一路即可。
+
+**字幕挡住游戏自带字幕** —— `Ctrl+F1` 把那条挪开。
+
+**杀软报风险** —— 程序会读系统音频、做全屏叠字，行为上像“监听”，个别杀软会提示。源码就在 `src\`，可以自己看。
+
+**换电脑** —— 整个文件夹拷过去即可，`runtime\` 自带 Python；`config.json` 想沿用就一起拷，想重来就删掉。
+
+## 许可
+
+代码 MIT，见 [LICENSE](LICENSE)。
+
+字幕数据库与识别引擎归上游 [Veyra-LocalizationPlus](https://github.com/liusihang/Veyra-LocalizationPlus) 所有，本仓库只做显示层。
+
+## 免责
+
+与 Rockstar Games、Take-Two 及其关联方无关；不修改、不注入、不破解游戏，只处理本机音频回环。

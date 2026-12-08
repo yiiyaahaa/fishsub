@@ -1,0 +1,25 @@
+# 运行时与产物
+/runtime/
+/app/
+/libs/
+/dist/
+*.log
+*.zip
+*.7z
+
+# 个人配置与运行痕迹
+config.json
+stop.flag
+__pycache__/
+*.pyc
+*.pyo
+
+# 编译中间件
+bin/
+obj/
+FishSub启动器.exe
+
+# 编辑器
+.vscode/
+.idea/
+*.swp

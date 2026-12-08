@@ -1,0 +1,68 @@
+{
+  "auto_device": true,
+  "hold": 5.0,
+  "font": "Microsoft YaHei",
+  "color": "#ffffff",
+  "size": 26,
+  "visible": true,
+  "offset_ms": 0,
+  "music": true,
+  "caption": true,
+  "status": false,
+  "game_only": true,
+  "game_process": "larp,game_scarlett_master",
+  "align": "right",
+  "auto_follow": true,
+  "bars": {
+    "music": {
+      "x": 0,
+      "y": 0,
+      "w": 820,
+      "scale": 1.0,
+      "lines": 5,
+      "on": false,
+      "color": "",
+      "placed": false
+    },
+    "radio": {
+      "x": 0,
+      "y": 0,
+      "w": 720,
+      "scale": 1.0,
+      "lines": 3,
+      "on": false,
+      "color": "",
+      "placed": false
+    },
+    "npc": {
+      "x": 0,
+      "y": 0,
+      "w": 640,
+      "scale": 1.0,
+      "lines": 3,
+      "on": false,
+      "color": "",
+      "placed": false
+    },
+    "station": {
+      "x": 0,
+      "y": 0,
+      "w": 520,
+      "scale": 1.0,
+      "lines": 1,
+      "on": false,
+      "color": "",
+      "placed": false
+    },
+    "policehud": {
+      "x": 0,
+      "y": 0,
+      "w": 760,
+      "scale": 1.0,
+      "lines": 6,
+      "on": false,
+      "color": "",
+      "placed": false
+    }
+  }
+}

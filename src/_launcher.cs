@@ -1,0 +1,1240 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Management;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+
+class FishSubLauncher : Form
+{
+    const string MUTEX = "FishSub_SingleInstance";
+    string here;
+    string pyw;
+    string python;
+    Label state;
+    bool busy;
+
+    // 设置控件
+    TrackBar trkHold;
+    Label lbHoldVal;
+    Label[] chks;
+    bool[] chkOn;
+    string[] barColor;
+    bool[] colorTouched;      // 只有用户动过才写回，别覆盖别处刚设的颜色
+    Button[] swatch;
+    System.Windows.Forms.Timer saveTimer;
+    NotifyIcon tray;
+    Label lbFollow;
+    static readonly string[] PACK_NAMES = { "歌词", "电台", "路人", "警情" };
+    static readonly string[] PACK_KEYS = { "music", "radio", "npc", "policehud" };
+    static readonly string[] PACK_ASSET = { "Music", "Radio", "NPC", "Police" };
+    const string REL_API = "https://api.github.com/repos/liusihang/Veyra-LocalizationPlus/releases/latest";
+    Label[] packLb = new Label[4];
+    Button[] packDl = new Button[4];
+    bool packBusy;
+    int zipLogLeft = 12;
+    int packIdx = -1;
+
+    Label lbRepo;
+    const string REPO_URL = "https://github.com/liusihang/Veyra-LocalizationPlus/releases";
+    Dictionary<string, bool> packs = new Dictionary<string, bool>();
+    bool autoFollow = true;
+    TextBox tbGta;
+    string gtaPath = "";
+    string[] gameNames = new string[] { "game_scarlett_master", "PlayGTAVI", "GTA6", "Larp" };
+    bool gameWas = false;
+    System.Windows.Forms.Timer followTimer;
+    volatile bool followBusy = false;
+    static readonly string[] BAR_KEYS = { "music", "radio", "npc", "station", "policehud" };
+    static readonly string[] BAR_NAMES = { "歌词", "电台", "路人", "电台名", "警情面板" };
+
+    bool trayOnly;
+    float K = 1f;                      // DPI 缩放（96dpi 基准）
+
+    int S(int v) { return (int)Math.Round(v * K); }
+    int S(float v) { return (int)Math.Round(v * K); }
+
+    public FishSubLauncher(bool startInTray)
+    {
+        trayOnly = startInTray;
+        here = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+        pyw = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+              + @"\Programs\Python\Python312\pythonw.exe";
+        python = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+              + @"\Programs\Python\Python312\python.exe";
+
+        Text = "FishSub 启动器";
+        AutoScaleMode = AutoScaleMode.None;   // 坐标我们自己按 K 乘，不让 WinForms 再算一遍
+        try
+        {
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
+                K = Math.Max(1f, g.DpiX / 96f);
+        }
+        catch { K = 1f; }
+        ClientSize = new Size(S(474), S(566));
+        BackColor = Color.FromArgb(21, 23, 27);
+        FormBorderStyle = FormBorderStyle.FixedSingle;
+        MaximizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen;
+        Font = new Font("Microsoft YaHei UI", 9f);
+
+        Add(20, 6, "FishSub", 22f, true, Color.FromArgb(127, 214, 255));
+        Add(24, 48, "GTA6 电台 / 歌词 / 路人 / 警情 中文字幕", 9f, false, Color.FromArgb(127, 138, 153));
+        state = Add(24, 72, "检测中…", 10f, false, Color.FromArgb(154, 167, 182));
+        state.AutoSize = true;
+
+        Btn("▶  启动", 24, 100, true, 116, delegate { Go(false, "启动中…"); });
+        Btn("⏻  关闭字幕", 148, 100, false, 116, delegate { StopAll(true, "关闭中…"); });
+        Btn("▁  收进托盘", 272, 100, false, 116, delegate { HideToTray(); });
+
+        var lbHold = Add(24, 158, "一句字幕在屏幕上停留多久（秒）", 9f, false, Color.FromArgb(160, 172, 186));
+        lbHold.AutoSize = true;
+        trkHold = MakeTrack(24, 180, 300, 10, 100);
+        var tipHold = new ToolTip { AutoPopDelay = 12000, InitialDelay = 300 };
+        const string HOLD_TIP =
+            "字幕显示多久之后自动消失。\r\n" +
+            "· 有新的一句进来：立刻换成新的，不等这个时间走完；\r\n" +
+            "· 同一句反复被识别到：每来一次续期（至少再留 1.4 秒）；\r\n" +
+            "· 听不懂/没识别到：时间一到就收掉，不会挂着旧字幕；\r\n" +
+            "· 歌词按歌曲自己的时间轴走，基本不受这个值影响。";
+        tipHold.SetToolTip(lbHold, HOLD_TIP);
+        tipHold.SetToolTip(trkHold, HOLD_TIP);
+        trkHold.ValueChanged += delegate
+        {
+            lbHoldVal.Text = HoldVal().ToString("0.0");
+            if (saveTimer == null)
+            {
+                saveTimer = new System.Windows.Forms.Timer { Interval = 600 };
+                saveTimer.Tick += delegate { saveTimer.Stop(); SaveConf(); };
+            }
+            saveTimer.Stop();
+            saveTimer.Start();
+        };
+        lbHoldVal = Add(334, 184, "3.4", 10f, true, Color.FromArgb(255, 158, 199));
+        tipHold.SetToolTip(lbHoldVal, HOLD_TIP);
+
+        Add(24, 236, "显示哪几条 · 右边小方块改字体颜色（右键复原）", 9f, false, Color.FromArgb(160, 172, 186));
+        chks = new Label[BAR_KEYS.Length];
+        chkOn = new bool[BAR_KEYS.Length];
+        for (int i = 0; i < BAR_KEYS.Length; i++)
+        {
+            int idx = i;
+            int col = i % 3, row = i / 3;
+            chkOn[i] = true;
+            var c = new Label
+            {
+                Text = "",
+                Location = new Point(S(24 + col * 150), S(258 + row * 24)),
+                Size = new Size(S(114), S(22)),
+                ForeColor = Color.FromArgb(216, 222, 233),
+                BackColor = Color.Transparent,
+                Cursor = Cursors.Hand
+            };
+            c.Click += delegate
+            {
+                chkOn[idx] = !chkOn[idx];
+                PaintChk(idx);
+                Log("chk " + BAR_KEYS[idx] + " = " + chkOn[idx]);
+                SaveConf();
+            };
+            Controls.Add(c);
+            c.BringToFront();
+            chks[i] = c;
+            PaintChk(i);
+        }
+
+        // 每条字幕自己的字体颜色：点小方块选色，右键恢复默认
+        barColor = new string[BAR_KEYS.Length];
+        colorTouched = new bool[BAR_KEYS.Length];
+        swatch = new Button[BAR_KEYS.Length];
+        for (int i = 0; i < BAR_KEYS.Length; i++)
+        {
+            int idx = i;
+            int col = i % 3, row = i / 3;
+            var sw = new Button
+            {
+                Location = new Point(S(24 + col * 150 + 118), S(261 + row * 24)),
+                Size = new Size(S(20), S(18)),
+                FlatStyle = FlatStyle.Flat,
+                Text = "",
+                TabStop = false,
+                Cursor = Cursors.Hand
+            };
+            sw.FlatAppearance.BorderColor = Color.FromArgb(96, 108, 124);
+            sw.FlatAppearance.BorderSize = 1;
+            sw.Click += delegate { PickColor(idx); };
+            sw.MouseUp += delegate (object o, MouseEventArgs me)
+            {
+                if (me.Button == MouseButtons.Right)
+                {
+                    barColor[idx] = "";
+                    colorTouched[idx] = true;
+                    PaintSwatch(idx);
+                    SaveConf();
+                }
+            };
+            Controls.Add(sw);
+            sw.BringToFront();
+            swatch[i] = sw;
+            barColor[i] = "";
+            PaintSwatch(i);
+        }
+
+
+        Shown += delegate
+        {
+            if (trayOnly)
+            {
+                Hide();
+                EnsureWatchdog();
+                Log("started in tray");
+            }
+        };
+
+
+        lbFollow = Add(24, 316, "☑  自动跟随游戏（开游戏出字幕 · 退游戏关字幕）", 9f, false, Color.FromArgb(216, 222, 233));
+        lbFollow.AutoSize = true;
+        lbFollow.Cursor = Cursors.Hand;
+        lbFollow.Click += delegate { autoFollow = !autoFollow; PaintFollow(); SaveConf(); };
+
+        Add(24, 344, "资源", 9f, false, Color.FromArgb(154, 167, 182));
+        for (int i = 0; i < 4; i++)
+        {
+            int idx = i;
+            packLb[i] = Add(52 + i * 88, 344, PACK_NAMES[i] + " …", 9f, false, Color.FromArgb(154, 167, 182));
+            packLb[i].AutoSize = true;
+            packDl[i] = Btn("下载", 52 + i * 88 + 48, 341, false, 40, delegate { DownloadPack(idx); });
+            packDl[i].Height = S(22);
+            packDl[i].Font = new Font("Microsoft YaHei UI", 8f);
+            packDl[i].Visible = false;
+        }
+
+        Add(24, 374, "GTA 启动程序（exe / bat / cmd / lnk）", 9f, false, Color.FromArgb(160, 172, 186));
+        tbGta = new TextBox
+        {
+            Location = new Point(S(24), S(396)), Size = new Size(S(248), S(26)),
+            BorderStyle = BorderStyle.FixedSingle,
+            BackColor = Color.FromArgb(28, 32, 38),
+            ForeColor = Color.FromArgb(216, 222, 233),
+            Font = new Font("Microsoft YaHei UI", 8.5f),
+            ReadOnly = true,
+        };
+        Controls.Add(tbGta);
+        var bSel = Btn("选择…", 280, 396, false, 56, delegate { PickGta(); });
+        bSel.Height = S(26); bSel.Font = new Font("Microsoft YaHei UI", 8.5f);
+        var bGta = Btn("▶  启动 GTA", 344, 396, true, 104, delegate { LaunchGta(); });
+        bGta.Height = S(26); bGta.Font = new Font("Microsoft YaHei UI", 8.5f);
+
+        Btn("⛶  编辑布局 (Ctrl+F1)", 24, 440, true, 372, delegate { FullscreenConfig(); });
+
+        Add(24, 494, "布局：Ctrl+F1 拖动 / 滚轮缩放，Esc 存盘", 8f, false, Color.FromArgb(95, 107, 120));
+        Add(24, 514, "Ctrl+F3 显隐 / Ctrl+F1 编辑布局", 8f, false, Color.FromArgb(95, 107, 120));
+
+        lbRepo = Add(24, 536, "资源包仓库：github.com/liusihang/Veyra-LocalizationPlus/releases", 8f, false, Color.FromArgb(110, 160, 220));
+        lbRepo.AutoSize = true;
+        lbRepo.Cursor = Cursors.Hand;
+        lbRepo.Click += delegate { OpenRepo(); };
+        var tip = new ToolTip();
+        tip.SetToolTip(lbRepo, "点这里打开资源包下载页（Police / Radio / Music / NPC）");
+
+        // 点右上角叉 = 退出启动器，也要把主程序一起停掉，别留隐形实例
+        FormClosing += delegate
+        {
+            try { StopAll(false, null); } catch { }
+            try { StopWatchdog(); } catch { }
+        };
+
+        // 右下角托盘图标：双击亮出启动器，右键四个功能
+        Icon appIcon = null;
+        try
+        {
+            string icoPath = System.IO.Path.Combine(here, "fishsub.ico");
+            if (System.IO.File.Exists(icoPath)) appIcon = new Icon(icoPath);
+            else appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);   // 兜底：用 exe 自带的图标
+        }
+        catch { }
+        if (appIcon != null) Icon = appIcon;
+        tray = new NotifyIcon
+        {
+            Icon = appIcon ?? Icon,
+            Text = "FishSub 字幕",
+            Visible = true
+        };
+        var menu = new ContextMenuStrip();
+        menu.Items.Add("显示启动器", null, delegate { ShowTray(); });
+        menu.Items.Add("启动字幕", null, delegate { ShowTray(); Go(false, "启动中…"); });
+        menu.Items.Add("关闭字幕", null, delegate { StopAll(true, "关闭中…"); });
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("退出启动器", null, delegate { QuitAll(); });
+        tray.ContextMenuStrip = menu;
+        tray.DoubleClick += delegate { Log("tray dblclick"); ShowTray(); };
+        tray.MouseClick += delegate (object o, MouseEventArgs e) { Log("tray click " + e.Button); };
+
+        LoadConf();
+        PaintFollow();
+        CheckPacks();
+        Tick();
+
+        // 自动跟随游戏：启动器自己在，就不需要 _watchdog.pyw 了，先把它收掉免得两边抢
+        try { StopWatchdog(); } catch { }
+        followTimer = new System.Windows.Forms.Timer { Interval = 3000 };
+        followTimer.Tick += delegate { FollowGame(); };
+        followTimer.Start();
+    }
+
+    // ---------- 自动跟随游戏
+
+    void PaintFollow()
+    {
+        if (lbFollow == null) return;
+        lbFollow.Text = (autoFollow ? "\u2611  " : "\u2610  ") + "自动跟随游戏（开游戏出字幕 · 退游戏关字幕）";
+        lbFollow.ForeColor = autoFollow ? Color.FromArgb(216, 222, 233) : Color.FromArgb(120, 130, 143);
+    }
+
+    void OpenRepo()
+    {
+        try
+        {
+            Log("open repo");
+            System.Diagnostics.Process.Start(new ProcessStartInfo(REPO_URL) { UseShellExecute = true });
+        }
+        catch (Exception ex) { Log("open repo failed " + ex.Message); }
+    }
+
+    void CheckPacks()
+    {
+        packs.Clear();
+        if (!System.IO.Directory.Exists(System.IO.Path.Combine(here, "GameSub")))
+        {
+            Log("packs: GameSub 目录不存在，全部按缺失处理");
+            PaintPacks();
+            return;
+        }
+        try
+        {
+            var psi = new ProcessStartInfo(python, "\"" + here + "\\_packs.py\"")
+            {
+                WorkingDirectory = here,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                StandardOutputEncoding = System.Text.Encoding.UTF8,
+                CreateNoWindow = true
+            };
+            using (var p = Process.Start(psi))
+            {
+                var sb = new System.Text.StringBuilder();
+                var rd = p.StandardOutput.ReadLineAsync();
+                var deadline = DateTime.Now.AddSeconds(10);
+                while (true)
+                {
+                    if (rd == null) break;
+                    if (!rd.Wait(200)) { if (DateTime.Now > deadline) { try { p.Kill(); } catch { } break; } continue; }
+                    if (rd.Result == null) break;
+                    sb.AppendLine(rd.Result);
+                    rd = p.StandardOutput.ReadLineAsync();
+                }
+                string outp = sb.ToString();
+                p.WaitForExit(3000);
+                foreach (var line in outp.Split('\n'))
+                {
+                    var t = line.Trim();
+                    if (t.Length == 0 || t[0] == '#') continue;
+                    int i = t.IndexOf('=');
+                    if (i <= 0) continue;
+                    packs[t.Substring(0, i)] = t.Substring(i + 1) == "ok";
+                }
+            }
+        }
+        catch (Exception ex) { Log("packs failed " + ex.Message); }
+        PaintPacks();
+    }
+
+    void PaintPacks()
+    {
+        for (int i = 0; i < PACK_KEYS.Length; i++)
+        {
+            bool ok = packs.ContainsKey(PACK_KEYS[i]) && packs[PACK_KEYS[i]];   // 没查到 = 缺
+            if (packLb[i] != null)
+            {
+                packLb[i].Text = PACK_NAMES[i] + (ok ? " ✓" : " ✗");
+                packLb[i].ForeColor = ok ? Color.FromArgb(120, 190, 140) : Color.FromArgb(240, 150, 150);
+            }
+            if (packDl[i] != null) packDl[i].Visible = !ok;
+        }
+        // 缺包的那一条直接禁用，点了也开不出来
+        for (int i = 0; i < chkOn.Length; i++)
+        {
+            string k = BAR_KEYS[i];
+            // 电台名的名字来自电台念白，也可能从音乐里反查，所以电台或歌词有一个就能用
+            bool ok = (k == "station")
+                ? ((packs.ContainsKey("radio") && packs["radio"]) ||
+                   (packs.ContainsKey("music") && packs["music"]))
+                : (packs.ContainsKey(k) && packs[k]);
+            if (!ok && chkOn[i])
+            {
+                chkOn[i] = false;
+                PaintChk(i);
+            }
+            chks[i].Enabled = ok;
+            chks[i].ForeColor = ok
+                ? Color.FromArgb(216, 222, 233)
+                : Color.FromArgb(90, 96, 106);
+        }
+    }
+
+    // ---------- 资源包下载：拉上游 release，解压进 GameSub ----------
+    void DownloadPack(int i)
+    {
+        if (packBusy) return;
+        packBusy = true;
+        packIdx = i;
+        string kw = PACK_ASSET[i];
+        packDl[i].ForeColor = Color.White;
+        packDl[i].Text = "0%";
+        Status("正在获取 " + PACK_NAMES[i] + " 的下载地址…", Color.FromArgb(200, 190, 150));
+        System.Threading.Tasks.Task.Run(delegate
+        {
+            try
+            {
+                DoDownload(kw);
+            }
+            catch (Exception e)
+            {
+                Log("download fail: " + e);
+                BeginInvoke((Action)delegate { Status("下载失败：" + e.Message, Color.FromArgb(240, 150, 150)); });
+            }
+            finally
+            {
+                packBusy = false;
+                BeginInvoke((Action)delegate
+                {
+                    foreach (var b in packDl)
+                        if (b != null) b.Text = "下载";
+                    packIdx = -1;
+                    CheckPacks();
+                    if (!busy)
+                        Status(Running() ? "● 运行中" : "○ 未运行",
+                               Running() ? Color.FromArgb(102, 209, 122) : Color.FromArgb(141, 151, 163));
+                });
+            }
+        });
+    }
+
+    // GitHub release 资产在国内常被墙；系统代理不可用时依次试几个公共镜像。
+    static readonly string[] MIRRORS = new string[]
+    {
+        "https://ghfast.top/",
+        "https://gh-proxy.com/",
+        "https://ghproxy.net/",
+    };
+
+    static string[] UrlVariants(string url)
+    {
+        var list = new System.Collections.Generic.List<string>();
+        list.Add(url);
+        foreach (var m in MIRRORS) list.Add(m + url);
+        return list.ToArray();
+    }
+
+    void DoDownload(string kw)
+    {
+        string json;
+        using (var wc = new System.Net.WebClient())
+        {
+            wc.Headers.Add("User-Agent", "FishSub-Launcher");
+            json = wc.DownloadString(REL_API);
+        }
+        string name, url;
+        if (!FindAsset(json, kw, out name, out url))
+            throw new Exception("上游 release 里没找到含 " + kw + " 的 zip");
+
+        string dlDir = System.IO.Path.Combine(here, "GameSub", "_incoming");
+        System.IO.Directory.CreateDirectory(dlDir);
+        string zip = System.IO.Path.Combine(dlDir, name);
+
+        var handler = new System.Net.Http.HttpClientHandler();
+        handler.AllowAutoRedirect = true;      // 走系统代理设置（有就用、没有就直连）
+        bool got = false;
+        Exception lastErr = null;
+        foreach (string cand in UrlVariants(url))
+        {
+            try
+            {
+                using (var http = new System.Net.Http.HttpClient(handler))
+                {
+                    http.Timeout = TimeSpan.FromMinutes(30);
+                    using (var resp = http.GetAsync(cand, System.Net.Http.HttpCompletionOption.ResponseHeadersRead).Result)
+                    {
+                        resp.EnsureSuccessStatusCode();
+                        long total = resp.Content.Headers.ContentLength ?? -1;
+                        using (var src = resp.Content.ReadAsStreamAsync().Result)
+                        using (var dst = System.IO.File.Create(zip))
+                        {
+                            var buf = new byte[1 << 20];
+                            long done = 0;
+                            int n;
+                            var last = DateTime.Now;
+                            while ((n = src.Read(buf, 0, buf.Length)) > 0)
+                            {
+                                dst.Write(buf, 0, n);
+                                done += n;
+                                if ((DateTime.Now - last).TotalMilliseconds > 400)
+                                {
+                                    last = DateTime.Now;
+                                    string pct = total > 0
+                                        ? (done * 100 / total).ToString() + "%  " + (done / 1048576) + "/" + (total / 1048576) + " MB"
+                                        : (done / 1048576) + " MB";
+                                    string msg = "下载 " + name + "  " + pct;
+                                    int bi = packIdx;
+                                    string shortPct = total > 0 ? (done * 100 / total) + "%" : (done / 1048576) + "MB";
+                                    BeginInvoke((Action)delegate
+                                    {
+                                        Status(msg, Color.FromArgb(200, 190, 150));
+                                        if (bi >= 0 && bi < packDl.Length && packDl[bi] != null)
+                                            packDl[bi].Text = shortPct;
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                Log("pack source: " + cand);
+                got = true;
+                break;
+            }
+            catch (Exception ex)
+            {
+                lastErr = ex;
+                Log("source failed: " + cand + " -> " + ex.Message);
+                try { if (System.IO.File.Exists(zip)) System.IO.File.Delete(zip); } catch { }
+            }
+        }
+        if (!got)
+            throw new Exception("所有下载地址都失败：" + (lastErr == null ? "unknown" : lastErr.Message));
+
+        BeginInvoke((Action)delegate { Status("解压安装中…", Color.FromArgb(200, 190, 150)); });
+        zipLogLeft = 12;
+        InstallZip(zip);
+        try { System.IO.File.Delete(zip); } catch { }
+        Log("pack installed: " + name);
+    }
+
+    static bool FindAsset(string json, string kw, out string name, out string url)
+    {
+        name = null; url = null;
+        var rx = new System.Text.RegularExpressions.Regex(
+            "\"name\"\\s*:\\s*\"([^\"]+\\.zip)\"[\\s\\S]*?\"browser_download_url\"\\s*:\\s*\"([^\"]+)\"",
+            System.Text.RegularExpressions.RegexOptions.Singleline);
+        foreach (System.Text.RegularExpressions.Match m in rx.Matches(json))
+        {
+            string n = m.Groups[1].Value;
+            if (n.IndexOf(kw, StringComparison.OrdinalIgnoreCase) < 0) continue;
+            name = n;
+            url = m.Groups[2].Value;
+            return true;
+        }
+        return false;
+    }
+
+    // 解压到 GameSub：兼容「zip 里多套一层目录」和「顶层就是 radio/ music/ …」
+    void InstallZip(string zipPath)
+    {
+        string gs = System.IO.Path.Combine(here, "GameSub");
+        System.IO.Directory.CreateDirectory(gs);
+        string tmp = System.IO.Path.Combine(gs, "_incoming", "x_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+        System.IO.Directory.CreateDirectory(tmp);
+        System.IO.Compression.ZipFile.ExtractToDirectory(zipPath, tmp);
+
+        // 剥壳：只剥「整包套的那层外壳」（GameSub / LocalizationPlus 之类）。
+        // 注意 release 包里常在外壳同层带一个 使用说明.md，那是散文件，不能因此判定"没有外壳"。
+        string root = tmp;
+        var loose = new System.Collections.Generic.List<string>();
+        var wrap = new System.Collections.Generic.HashSet<string>(
+            new string[] { "gamesub", "game_sub", "localizationplus", "localizationplus-database" });
+        for (int depth = 0; depth < 3; depth++)
+        {
+            string[] fs = System.IO.Directory.GetFiles(root);
+            string[] ds = System.IO.Directory.GetDirectories(root);
+            if (ds.Length != 1) break;
+            if (!wrap.Contains(System.IO.Path.GetFileName(ds[0]).ToLowerInvariant())) break;
+            loose.AddRange(fs);
+            root = ds[0];
+        }
+        MergeDir(root, gs);
+        foreach (var f in loose)
+        {
+            try { System.IO.File.Copy(f, System.IO.Path.Combine(gs, System.IO.Path.GetFileName(f)), true); }
+            catch { }
+        }
+        try { System.IO.Directory.Delete(tmp, true); } catch { }
+    }
+
+    static void MergeDir(string from, string to)
+    {
+        System.IO.Directory.CreateDirectory(to);
+        foreach (var f in System.IO.Directory.GetFiles(from))
+        {
+            string target = System.IO.Path.Combine(to, System.IO.Path.GetFileName(f));
+            if (System.IO.File.Exists(target))
+            {
+                try { System.IO.File.SetAttributes(target, System.IO.FileAttributes.Normal); } catch { }
+            }
+            System.IO.File.Copy(f, target, true);
+        }
+        foreach (var d in System.IO.Directory.GetDirectories(from))
+            MergeDir(d, System.IO.Path.Combine(to, System.IO.Path.GetFileName(d)));
+    }
+
+    bool GameRunning()
+    {
+        foreach (var n in gameNames)
+        {
+            try
+            {
+                if (System.Diagnostics.Process.GetProcessesByName(n).Length > 0) return true;
+            }
+            catch { }
+        }
+        return false;
+    }
+
+    void FollowGame()
+    {
+        if (!autoFollow || followBusy) return;
+        bool g = GameRunning();
+        bool r = Running();
+        if (g == gameWas) return;          // 只认"开/关游戏"这个跳变，手动点关闭不会被立刻拉起来
+        gameWas = g;
+        followBusy = true;
+        Log("follow game=" + g + " running=" + r);
+        var th = new Thread(delegate ()
+        {
+            try
+            {
+                if (g && !r) { Status("检测到游戏，启动字幕…", Color.FromArgb(255, 204, 102)); Go(false, "启动中…"); }
+                else if (!g && r) { Status("游戏已退出，关闭字幕", Color.FromArgb(255, 158, 199)); StopAll(false, null); }
+            }
+            catch (Exception ex) { Log("follow failed " + ex.Message); }
+            finally { followBusy = false; }
+        });
+        th.IsBackground = true;
+        th.Start();
+    }
+
+    void EnsureWatchdog()
+    {
+        try
+        {
+            var procs = System.Diagnostics.Process.GetProcessesByName("pythonw");
+            foreach (var p in procs)
+            {
+                string cl = "";
+                try { cl = WmiCommandLine(p.Id); } catch { }
+                if (cl.IndexOf("_watchdog.pyw", StringComparison.OrdinalIgnoreCase) >= 0) return;
+            }
+            var psi = new ProcessStartInfo(pyw, "\"" + here + "\\_watchdog.pyw\"")
+            {
+                WorkingDirectory = here,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            Process.Start(psi);
+            Log("watchdog started by launcher");
+        }
+        catch (Exception ex) { Log("watchdog start failed " + ex.Message); }
+    }
+
+    static string WmiCommandLine(int pid)
+    {
+        using (var q = new System.Management.ManagementObjectSearcher(
+            "SELECT CommandLine FROM Win32_Process WHERE ProcessId=" + pid))
+        {
+            foreach (System.Management.ManagementObject o in q.Get())
+                return (o["CommandLine"] ?? "").ToString();
+        }
+        return "";
+    }
+
+    void HideToTray()
+    {
+        Log("hide to tray");
+        Hide();
+        if (tray != null)
+        {
+            try { tray.BalloonTipTitle = "FishSub"; tray.BalloonTipText = "已收进托盘，双击图标打开启动器"; tray.ShowBalloonTip(2000); }
+            catch { }
+        }
+    }
+
+    void ShowTray()
+    {
+        Log("tray show");
+        Show();
+        WindowState = FormWindowState.Normal;
+        Activate();
+        BringToFront();
+    }
+
+    void QuitAll()
+    {
+        try { StopAll(false, null); } catch { }
+        try { StopWatchdog(); } catch { }
+        if (tray != null) { tray.Visible = false; tray.Dispose(); }
+        Close();
+    }
+
+
+
+
+
+    static Color ParseHex(string hex)
+    {
+        try
+        {
+            if (hex != null && hex.Length == 7 && hex[0] == '#')
+                return Color.FromArgb(
+                    Convert.ToInt32(hex.Substring(1, 2), 16),
+                    Convert.ToInt32(hex.Substring(3, 2), 16),
+                    Convert.ToInt32(hex.Substring(5, 2), 16));
+        }
+        catch { }
+        return Color.Empty;
+    }
+
+    void PaintSwatch(int i)
+    {
+        Color c = ParseHex(barColor[i]);
+        if (c.IsEmpty)
+        {
+            swatch[i].BackColor = Color.FromArgb(34, 39, 48);
+            swatch[i].ForeColor = Color.FromArgb(120, 130, 143);
+            swatch[i].Text = "·";
+            swatch[i].FlatAppearance.BorderColor = Color.FromArgb(96, 108, 124);
+        }
+        else
+        {
+            swatch[i].BackColor = c;
+            swatch[i].Text = "";
+            bool light = (c.R * 299 + c.G * 587 + c.B * 114) > 140000;
+            swatch[i].FlatAppearance.BorderColor = light
+                ? Color.FromArgb(70, 76, 88) : Color.FromArgb(210, 218, 230);
+        }
+    }
+
+    void PickColor(int i)
+    {
+        using (var dlg = new ColorDialog())
+        {
+            Color cur = ParseHex(barColor[i]);
+            dlg.Color = cur.IsEmpty ? Color.White : cur;
+            dlg.FullOpen = true;
+            if (dlg.ShowDialog(this) != DialogResult.OK) return;
+            barColor[i] = string.Format("#{0:x2}{1:x2}{2:x2}", dlg.Color.R, dlg.Color.G, dlg.Color.B);
+            colorTouched[i] = true;
+            PaintSwatch(i);
+            Log("color " + BAR_KEYS[i] + " = " + barColor[i]);
+            SaveConf();
+        }
+    }
+
+    void PaintChk(int i)
+    {
+        chks[i].Text = (chkOn[i] ? "☑  " : "☐  ") + BAR_NAMES[i];
+        chks[i].ForeColor = chkOn[i]
+            ? Color.FromArgb(216, 222, 233)
+            : Color.FromArgb(120, 130, 143);
+    }
+
+    // ---------- 控件小工具
+
+    Label Add(int x, int y, string text, float size, bool bold, Color fg)
+    {
+        var l = new Label
+        {
+            Text = text,
+            Location = new Point(S(x), S(y)),
+            AutoSize = true,
+            ForeColor = fg,
+            Font = new Font("Microsoft YaHei UI", size, bold ? FontStyle.Bold : FontStyle.Regular),
+            BackColor = Color.Transparent
+        };
+        Controls.Add(l);
+        return l;
+    }
+
+    Button Btn(string text, int x, int y, bool primary, int w, EventHandler click)
+    {
+        var b = new Button
+        {
+            Text = text,
+            Location = new Point(S(x), S(y)),
+            Size = new Size(S(w), S(40)),
+            FlatStyle = FlatStyle.Flat,
+            ForeColor = primary ? Color.White : Color.FromArgb(216, 222, 233),
+            BackColor = primary ? Color.FromArgb(47, 125, 50) : Color.FromArgb(43, 45, 49),
+            Cursor = Cursors.Hand,
+            Font = new Font("Microsoft YaHei UI", 10f)
+        };
+        b.FlatAppearance.BorderSize = 0;
+        b.Click += click;
+        Controls.Add(b);
+        return b;
+    }
+
+    TrackBar MakeTrack(int x, int y, int w, int min, int max)
+    {
+        var t = new TrackBar
+        {
+            Location = new Point(S(x), S(y)),
+            Width = S(w),
+            Height = S(45),
+            Minimum = min,
+            Maximum = max,
+            TickStyle = TickStyle.None,
+            SmallChange = 1,
+            LargeChange = 5,
+            BackColor = Color.FromArgb(21, 23, 27)
+        };
+        Controls.Add(t);
+        return t;
+    }
+
+    double HoldVal() { return Math.Round(trkHold.Value / 10.0, 1); }
+
+    // ---------- 进程
+
+    bool Running()
+    {
+        try
+        {
+            using (var m = Mutex.OpenExisting(MUTEX)) return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    void StopWatchdog()
+    {
+        // 退出启动器要连看护一起收，否则游戏还开着时它 4 秒内又把字幕拉起来
+        try
+        {
+            var q = new ManagementObjectSearcher(
+                "SELECT ProcessId,CommandLine FROM Win32_Process WHERE Name='pythonw.exe' OR Name='python.exe'");
+            foreach (ManagementObject o in q.Get())
+            {
+                try
+                {
+                    string cl = o["CommandLine"] as string;
+                    if (cl == null) continue;
+                    if (cl.IndexOf("_watchdog.pyw", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    uint pid = (uint)o["ProcessId"];
+                    using (var p = Process.GetProcessById((int)pid)) { p.Kill(); }
+                    Log("watchdog killed " + pid);
+                }
+                catch { }
+            }
+        }
+        catch { }
+    }
+
+    void Log(string msg)
+    {
+        try
+        {
+            System.IO.File.AppendAllText(here + "\\launcher.log",
+                DateTime.Now.ToString("HH:mm:ss") + " " + msg + Environment.NewLine);
+        }
+        catch { }
+    }
+
+    void StopAll(bool report, string hint)
+    {
+        if (hint != null) Status(hint, Color.FromArgb(255, 204, 102));
+        int n = 0;
+        try
+        {
+            System.IO.File.WriteAllText(here + "\\stop.flag", "1");
+            Thread.Sleep(1300);
+        }
+        catch { }
+        if (!Running())
+        {
+            Log("stop by flag");
+            if (report) Status("已关闭", Color.FromArgb(255, 158, 199));
+            return;
+        }
+        try
+        {
+            var q = new ManagementObjectSearcher(
+                "SELECT ProcessId,CommandLine FROM Win32_Process WHERE Name='pythonw.exe' OR Name='python.exe'");
+            foreach (ManagementObject o in q.Get())
+            {
+                try
+                {
+                    string cl = o["CommandLine"] as string;
+                    if (cl == null) continue;
+                    if (cl.IndexOf("FishSub.pyw", StringComparison.OrdinalIgnoreCase) < 0
+                        && cl.IndexOf("gamesub", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    uint pid = (uint)o["ProcessId"];
+                    using (var p = Process.GetProcessById((int)pid)) { p.Kill(); n++; }
+                }
+                catch { }
+            }
+        }
+        catch { }
+        Log("stop " + n);
+        if (report) Status(n > 0 ? "已关闭 " + n + " 个进程" : "本来就没在跑", Color.FromArgb(255, 158, 199));
+    }
+
+    void Go(bool withSettings, string hint)
+    {
+        if (busy) return;
+        busy = true;
+        if (hint != null) Status(hint, Color.FromArgb(255, 204, 102));
+        var th = new Thread(delegate ()
+        {
+            try
+            {
+                StopAll(false, null);
+                Thread.Sleep(600);
+                CheckPacks();
+                string args = "\"" + here + "\\FishSub.pyw\"";
+                if (withSettings) args += " --settings";
+                try
+                {
+                    var psi = new ProcessStartInfo(pyw, args)
+                    {
+                        WorkingDirectory = here,
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    };
+                    using (var p = Process.Start(psi)) { }
+                    Log("spawn " + args);
+                }
+                catch (Exception ex)
+                {
+                    Log("spawn failed " + ex.Message);
+                    BeginInvoke((Action)delegate
+                    {
+                        busy = false;
+                        Status("启动失败：" + ex.Message, Color.FromArgb(255, 120, 120));
+                    });
+                    return;
+                }
+                bool up = false;
+                for (int i = 0; i < 14; i++)          // 最多等 7 秒
+                {
+                    Thread.Sleep(500);
+                    if (Running()) { up = true; break; }
+                }
+                BeginInvoke((Action)delegate
+                {
+                    busy = false;
+                    if (up) Tick();
+                    else Status("没起来 · 看 fishsub.log", Color.FromArgb(255, 120, 120));
+                });
+            }
+            catch (Exception ex)
+            {
+                Log("go failed " + ex);
+                BeginInvoke((Action)delegate
+                {
+                    busy = false;
+                    Status("启动失败：" + ex.Message, Color.FromArgb(255, 120, 120));
+                });
+            }
+        });
+        th.IsBackground = true;
+        th.Start();
+    }
+
+    void Status(string text, Color fg)
+    {
+        state.Text = text;
+        state.ForeColor = fg;
+        if (Environment.GetEnvironmentVariable("FISHSUB_DBG") == "1")
+            Log("dbg status='" + state.Text + "' bounds=" + state.Bounds +
+                " vis=" + state.Visible + " fg=" + fg);
+    }
+
+    void Tick()
+    {
+        if (!busy)
+        {
+            if (Running()) Status("● 运行中", Color.FromArgb(102, 209, 122));
+            else Status("○ 未运行", Color.FromArgb(141, 151, 163));
+        }
+        var t = new System.Windows.Forms.Timer { Interval = 1200 };
+        t.Tick += delegate { t.Stop(); t.Dispose(); Tick(); };
+        t.Start();
+    }
+
+    // ---------- 设置读写（走 _conf.py，跟主程序同一份 JSON）
+
+    Dictionary<string, string> ReadConf()
+    {
+        var d = new Dictionary<string, string>();
+        try
+        {
+            var psi = new ProcessStartInfo(python, "\"" + here + "\\_conf.py\" dump")
+            {
+                WorkingDirectory = here,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                StandardOutputEncoding = System.Text.Encoding.UTF8,
+                CreateNoWindow = true
+            };
+            using (var p = Process.Start(psi))
+            {
+                string outp = p.StandardOutput.ReadToEnd();
+                p.WaitForExit(8000);
+                foreach (var line in outp.Split('\n'))
+                {
+                    var s = line.Trim();
+                    int i = s.IndexOf('=');
+                    if (i > 0) d[s.Substring(0, i)] = s.Substring(i + 1);
+                }
+            }
+        }
+        catch (Exception ex) { Log("read conf failed " + ex.Message); }
+        return d;
+    }
+
+    void LoadConf()
+    {
+        var d = ReadConf();
+        string v;
+        if (d.TryGetValue("hold", out v))
+        {
+            double h; double.TryParse(v, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out h);
+            trkHold.Value = Math.Max(trkHold.Minimum, Math.Min(trkHold.Maximum, (int)Math.Round(h * 10)));
+            lbHoldVal.Text = (trkHold.Value / 10.0).ToString("0.0");
+        }
+        for (int i = 0; i < BAR_KEYS.Length; i++)
+        {
+            if (d.TryGetValue("on_" + BAR_KEYS[i], out v)) { chkOn[i] = v != "0"; PaintChk(i); }
+            if (d.TryGetValue("color_" + BAR_KEYS[i], out v)) { barColor[i] = v.Trim(); PaintSwatch(i); }
+        }
+        // gta 路径带中文，stdout 走代码页会乱，单独从 UTF-8 文件读
+        try
+        {
+            string tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "fishsub_gta_read.txt");
+            var psi = new ProcessStartInfo(python, "\"" + here + "\\_conf.py\" dumpgta \"" + tmp + "\"")
+            {
+                WorkingDirectory = here,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                CreateNoWindow = true
+            };
+            using (var pp = Process.Start(psi)) { pp.StandardOutput.ReadToEnd(); pp.WaitForExit(8000); }
+            if (System.IO.File.Exists(tmp))
+                SetGta(System.IO.File.ReadAllText(tmp, System.Text.Encoding.UTF8).Trim());
+        }
+        catch (Exception ex) { Log("gta load failed " + ex.Message); }
+    }
+
+    void SaveConf()
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.Append("set hold=").Append(HoldVal().ToString("0.0", System.Globalization.CultureInfo.InvariantCulture));
+        sb.Append(" auto_follow=").Append(autoFollow ? 1 : 0);
+        for (int i = 0; i < BAR_KEYS.Length; i++)
+        {
+            sb.Append(" on_").Append(BAR_KEYS[i]).Append('=').Append(chkOn[i] ? 1 : 0);
+            if (colorTouched[i])
+                sb.Append(" color_").Append(BAR_KEYS[i]).Append('=').Append(barColor[i] ?? "");
+        }
+        // gta 路径含中文，不走命令行参数（会被代码页吃掉），单独写 UTF-8 临时文件再导入
+        string gtaTmp = null;
+        if (!string.IsNullOrEmpty(gtaPath))
+        {
+            try
+            {
+                gtaTmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "fishsub_gta_path.txt");
+                System.IO.File.WriteAllText(gtaTmp, gtaPath, new System.Text.UTF8Encoding(false));
+            }
+            catch (Exception ex) { Log("gta tmp failed " + ex.Message); }
+        }
+        try
+        {
+            var psi = new ProcessStartInfo(python, "\"" + here + "\\_conf.py\" " + sb)
+            {
+                WorkingDirectory = here,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                StandardOutputEncoding = System.Text.Encoding.UTF8,
+                CreateNoWindow = true
+            };
+            using (var p = Process.Start(psi))
+            {
+                p.StandardOutput.ReadToEnd();
+                p.WaitForExit(8000);
+            }
+            if (gtaTmp != null)
+            {
+                var psi2 = new ProcessStartInfo(python, "\"" + here + "\\_conf.py\" setgta \"" + gtaTmp + "\"")
+                {
+                    WorkingDirectory = here,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                StandardOutputEncoding = System.Text.Encoding.UTF8,
+                    CreateNoWindow = true
+                };
+                using (var p2 = Process.Start(psi2))
+                {
+                    p2.StandardOutput.ReadToEnd();
+                    p2.WaitForExit(8000);
+                }
+            }
+            Log("saved " + sb);
+            Status("已保存 · 立即生效",
+                   Color.FromArgb(255, 158, 199));
+        }
+        catch (Exception ex)
+        {
+            Status("保存失败：" + ex.Message, Color.FromArgb(255, 120, 120));
+        }
+    }
+
+    // ---------- 全屏配置：拉起主程序后发 Ctrl+Alt+F9
+
+    [DllImport("user32.dll")]
+    static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+    void SendKeysCtrlAltF9()
+    {
+        const byte VK_CONTROL = 0x11, VK_F9 = 0x70;   // 0x70 = F1
+        const uint UP = 0x0002;
+        keybd_event(VK_CONTROL, 0, 0, UIntPtr.Zero);
+        keybd_event(VK_F9, 0, 0, UIntPtr.Zero);
+        Thread.Sleep(60);
+        keybd_event(VK_F9, 0, UP, UIntPtr.Zero);
+        keybd_event(VK_CONTROL, 0, UP, UIntPtr.Zero);
+    }
+
+
+    // ---------- GTA 启动程序 ----------
+    void SetGta(string path)
+    {
+        gtaPath = path ?? "";
+        if (tbGta == null) return;
+        tbGta.Text = gtaPath;
+        if (gtaPath.Length > 0)
+            tbGta.SelectionStart = gtaPath.Length;
+        Log("gta path = " + gtaPath);
+    }
+
+    void PickGta()
+    {
+        using (var dlg = new OpenFileDialog())
+        {
+            dlg.Title = "选择 GTA 启动程序";
+            dlg.Filter = "启动程序|*.exe;*.bat;*.cmd;*.lnk|所有文件|*.*";
+            dlg.CheckFileExists = true;
+            if (gtaPath.Length > 0)
+            {
+                try { dlg.InitialDirectory = System.IO.Path.GetDirectoryName(gtaPath); } catch { }
+            }
+            if (dlg.ShowDialog(this) != DialogResult.OK) return;
+            SetGta(dlg.FileName);
+            SaveConf();
+            Status("已保存 GTA 路径", Color.FromArgb(126, 217, 87));
+        }
+    }
+
+    void LaunchGta()
+    {
+        if (gtaPath.Length == 0 || !System.IO.File.Exists(gtaPath))
+        {
+            MessageBox.Show(this, "先在下面选好 GTA 的启动程序（exe / bat / cmd / lnk）。",
+                            "FishSub", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        try
+        {
+            string ext = System.IO.Path.GetExtension(gtaPath).ToLowerInvariant();
+            string dir = System.IO.Path.GetDirectoryName(gtaPath);
+            if (ext == ".bat" || ext == ".cmd")
+            {
+                var psi = new ProcessStartInfo("cmd.exe", "/c \"" + gtaPath + "\"")
+                {
+                    WorkingDirectory = dir,
+                    UseShellExecute = true,
+                    WindowStyle = ProcessWindowStyle.Minimized
+                };
+                Process.Start(psi);
+            }
+            else
+            {
+                var psi = new ProcessStartInfo(gtaPath)
+                {
+                    WorkingDirectory = dir,
+                    UseShellExecute = true
+                };
+                Process.Start(psi);
+            }
+            Log("launch gta: " + gtaPath);
+            Status("已启动 GTA · 等它起来", Color.FromArgb(126, 217, 87));
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "启动失败：" + ex.Message, "FishSub",
+                            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    void FullscreenConfig()
+    {
+        new Thread(delegate ()
+        {
+            try
+            {
+                if (!Running())
+                {
+                    Go(false, "先启动…");
+                    Thread.Sleep(9000);
+                }
+                SendKeysCtrlAltF9();
+                Log("sent ctrl+f1");
+            }
+            catch (Exception ex) { Log("f9 failed " + ex.Message); }
+        }) { IsBackground = true }.Start();
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr FindWindow(string cls, string title);
+    [DllImport("user32.dll")]
+    static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")]
+    static extern bool SetForegroundWindow(IntPtr h);
+
+    [STAThread]
+    static void Main()
+    {
+        // .NET Framework 默认只肯谈 TLS 1.0，连 GitHub 会被掐（"未能创建 SSL/TLS 安全通道"）
+        try
+        {
+            System.Net.ServicePointManager.SecurityProtocol |=
+                System.Net.SecurityProtocolType.Tls12;
+        }
+        catch { }
+        // 单实例：已经有启动器就把那个叫到前面，自己退出
+        IntPtr old = FindWindow(null, "FishSub 启动器");
+        if (old != IntPtr.Zero)
+        {
+            ShowWindow(old, 9);
+            SetForegroundWindow(old);
+            return;
+        }
+        Application.EnableVisualStyles();
+        bool trayMode = false;
+        foreach (string a in Environment.GetCommandLineArgs())
+            if (a.Trim().ToLower() == "--tray") trayMode = true;
+        Application.Run(new FishSubLauncher(trayMode));
+    }
+}

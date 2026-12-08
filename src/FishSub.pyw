@@ -1,0 +1,2565 @@
+# -*- coding: utf-8 -*-
+"""FishSub — GTA6 歌词 / 电台 / 路人字幕条（自包含，不依赖 Veyra）
+
+走 GameSub 的 worker 协议（与原版 Veyra 同一条路）：自己把 WASAPI 回环音频打成
+VASR 帧喂给 gamesub 的 worker，收三种事件各画一条独立置顶透明窗：
+
+  music   -> 歌词条（上一句 / 当前中文 / 当前原文 / 下一句）
+  radio   -> 电台条（台名 / 念白）
+  npc     -> 路人条（说话人 / 台词）
+
+Ctrl+F1 进「编辑布局」：半透明遮罩铺满屏幕，三条都能拖、滚轮等比缩放，
+Esc 收工，位置和大小写回 config.json。
+"""
+import ctypes
+import ctypes.wintypes
+import json
+import os
+import queue
+import re
+import sqlite3
+import struct
+import subprocess
+import sys
+import threading
+import time
+# 随包带的嵌入式 runtime 没有把 DLL 目录放进搜索路径，tkinter 会报
+# DLL load failed。这里手动补上（用系统 Python 跑时这两行不起作用）。
+_HERE0 = os.path.dirname(os.path.abspath(__file__))
+if hasattr(os, 'add_dll_directory'):
+    for _d in (os.path.join(_HERE0, 'runtime'), os.path.join(_HERE0, 'runtime', 'DLLs')):
+        if os.path.isdir(_d):
+            try:
+                os.add_dll_directory(_d)
+            except OSError:
+                pass
+_tcl = os.path.join(_HERE0, 'runtime', 'tcl', 'tcl8.6')
+if os.path.isdir(_tcl) and not os.environ.get('TCL_LIBRARY'):
+    os.environ['TCL_LIBRARY'] = _tcl
+
+import tkinter as tk
+import tkinter.font as tkfont
+from tkinter import ttk
+
+import numpy as np
+import pyaudiowpatch
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+APP = os.path.join(HERE, 'app')
+LIBS = os.path.join(HERE, 'libs')
+RUNTIME = os.path.join(HERE, 'runtime', 'python.exe')
+if not os.path.isfile(RUNTIME):        # 随包 runtime 缺失时退回系统 Python（需已装 numpy / pyaudiowpatch）
+    RUNTIME = sys.executable
+DB = os.path.join(HERE, 'Radio_library_CHS.sqlite')
+RADIO_TRACKS = os.path.join(HERE, 'GameSub', 'radio', 'tracks.sqlite')
+MUSIC_TRACKS = os.path.join(HERE, 'GameSub', 'music', 'tracks.sqlite')
+CFG = os.path.join(HERE, 'engine.json')
+RES_DIR = os.path.join(HERE, 'GameSub', 'resources.json')
+CONF_PATH = os.path.join(HERE, 'config.json')
+LOG_PATH = os.path.join(HERE, 'fishsub.log')
+
+OVERLAY = None          # _overlay.Overlay 实例（运行态画字）
+BARS = {}               # key -> Bar
+
+
+def _hex_rgb(val, fallback='#cfd8e3'):
+    v = (val or '').strip() or fallback
+    try:
+        v = v.lstrip('#')
+        if len(v) == 3:
+            v = ''.join(ch * 2 for ch in v)
+        return int(v[0:2], 16), int(v[2:4], 16), int(v[4:6], 16)
+    except Exception:
+        return 207, 216, 227
+
+TRANSPARENT = '#010203'
+MAGIC = 0x52534156
+HEADER = struct.Struct('<IIQqII')
+F_CONFIG, F_RESET, F_AUDIO, F_QUIT, F_GAP = 1, 2, 3, 4, 5
+SR = 16000
+USE_WORKER = True
+
+BAR_KEYS = ('music', 'radio', 'npc', 'station', 'policehud')
+BAR_TITLES = {'music': '歌词', 'radio': '电台', 'npc': '路人', 'station': '电台名', 'policehud': '警情面板'}
+BAR_LINES = {'music': 5, 'radio': 3, 'npc': 3, 'station': 1, 'policehud': 6}
+BAR_WIDTH = {'music': 820, 'radio': 720, 'npc': 640, 'station': 520, 'policehud': 1800}
+
+STATION_SEPS = ('\u00b7', '\u2027', '\u2022', '\u30fb', '|')
+
+
+def station_of(title):
+    """从 'Emotion 98.3 · Episode #12' 这种库里标题里取电台名。"""
+    t = (title or '').strip()
+    if not t:
+        return ''
+    for sep in STATION_SEPS:
+        if sep in t:
+            t = t.split(sep, 1)[0].strip()
+            break
+    return t[:28]
+
+
+_STATIONS = {}
+
+
+def station_map():
+    """audio_id -> 电台名；从 worker 用的那份库的 info.refs[0].station 取。"""
+    if _STATIONS:
+        return _STATIONS
+    try:
+        import sqlite3
+        db_path = DB
+        if not os.path.isfile(db_path) and os.path.isfile(RADIO_TRACKS):
+            db_path = RADIO_TRACKS          # 没带老的 Radio_library_CHS.sqlite 时，直接用资源包里的电台库
+            log('station db fallback', os.path.basename(RADIO_TRACKS))
+        con = sqlite3.connect('file:%s?mode=ro' % db_path.replace('\\', '/'), uri=True)
+        for aid, title, info in con.execute('SELECT id, title, info FROM tracks'):
+            name = ''
+            _cat = ''
+            try:
+                d = json.loads(info or '{}')
+                refs = d.get('refs')
+                if isinstance(refs, list) and refs and isinstance(refs[0], dict):
+                    name = (refs[0].get('station') or '').strip()
+                    _cat = (refs[0].get('category') or '').strip().lower()
+            except ValueError:
+                pass
+            if not name:
+                name = station_of(title)
+            if name:
+                _STATIONS[aid] = name[:28]
+                _RADIO_KIND[aid] = _cat
+        con.close()
+        log('station db', len(_STATIONS), 'kind', len(_RADIO_KIND))
+    except Exception as exc:
+        log('station db failed', repr(exc)[:80])
+    return _STATIONS
+
+
+_SONG_STATION = {}
+_RADIO_KIND = {}
+
+POLICE_SUB = os.path.join(HERE, 'GameSub', 'police', 'unified.subtitles.zh-Hans.sqlite')
+_POLICE_ZH = {}
+_POLICE_DB = [None]
+
+
+def police_zh(aid):
+    """警用音效自带中文台词表（audio_id -> zh），比等引擎翻译快也准。"""
+    aid = (aid or '').strip()
+    if not aid:
+        return ''
+    if aid in _POLICE_ZH:
+        return _POLICE_ZH[aid]
+    if _POLICE_DB[0] is None:
+        try:
+            _POLICE_DB[0] = sqlite3.connect('file:' + POLICE_SUB + '?mode=ro', uri=True)
+            _POLICE_DB[0].execute('PRAGMA query_only=ON')
+            log('police zh db', os.path.basename(POLICE_SUB))
+        except Exception as exc:
+            _POLICE_DB[0] = False
+            log('police zh db failed', repr(exc)[:80])
+    db = _POLICE_DB[0]
+    zh = ''
+    if db:
+        try:
+            row = db.execute('select zh from subtitle_cue where audio_id=? limit 1', (aid,)).fetchone()
+            zh = (row[0] or '').strip() if row else ''
+        except Exception:
+            zh = ''
+    if len(_POLICE_ZH) < 3000:
+        _POLICE_ZH[aid] = zh
+    return zh
+
+ADVERT_TEXT = '广告'
+_MUSIC_KEY = {}
+_STATION_MISSED = set()
+STATIONS_ZH_PATH = os.path.join(HERE, 'stations_zh.json')
+STATION_HOLD = 15.0      # 由音乐/电台事件流续命：还在放就一直在，没事件自然消失
+STATION_UNKNOWN = '歌曲未匹配电台'
+POLICE_UNIT_ZH = {'tracking': '跟踪', 'tactical': '战术', 'air': '空中', 'patrol': '巡逻',
+                  'k9': '警犬', 'traffic': '交通', 'swat': '特警', 'detective': '侦查'}
+POLICE_STAGE_ZH = {'enroute': '在途', 'on_scene': '已到场', 'deployed': '部署中', 'deploying': '部署中',
+                   'waiting': '等待', 'clearing': '撤离中', 'withdrawn': '已撤离', 'searching': '搜索',
+                   'arriving': '在途', 'staging': '待命', 'requested': '已请求', 'ordered': '已下令',
+                   'unavailable': '不可用', 'returning': '返航', 'refueling': '加油中',
+                   'expected': '预计到达', 'dispatched': '已派出', 'reported': '已通报'}
+POLICE_PART_ZH = {'top': '上装', 'bottom': '下装', 'fullBody': '全身', 'headgear': '头饰'}
+POLICE_SEARCH_ZH = {'searching': '搜索中', 'resumed': '恢复搜索', 'suspended': '暂停搜索',
+                    'withdrawn': '已撤回', 'blockade': '路障已设置'}
+POLICE_TAGS = {'reported': '已响应', 'responding': '已响应', 'heat': '追捕中',
+               'heat_known': '追捕中 · 特征已锁定', 'heat_unknown': '追捕中 · 特征不明'}
+
+_ZH = {}
+
+
+def station_zh(name):
+    """英文台名 -> 中文台名；没收录的原样返回。改 stations_zh.json 重启即生效。"""
+    if not _ZH:
+        try:
+            with open(STATIONS_ZH_PATH, encoding='utf-8') as fh:
+                d = json.load(fh)
+            if isinstance(d, dict):
+                for k, v in d.items():
+                    if v:
+                        _ZH[str(k).strip()] = str(v).strip()
+            log('station zh', len(_ZH))
+        except (OSError, ValueError) as exc:
+            log('station zh failed', repr(exc)[:60])
+    return _ZH.get((name or '').strip(), '') or name
+
+
+def song_station_map():
+    """song_key -> 电台名：电台库标题形如 'Emotion 98.3 · the_flame · 1247a5bd'，
+    只保留唯一对应某台的歌（同一首在多台播的 key 不猜）。"""
+    if _SONG_STATION:
+        return _SONG_STATION
+    try:
+        import sqlite3
+        pat = re.compile(r'^(.+?)\s*[\u00b7\u30fb]\s*(.+?)\s*[\u00b7\u30fb]\s*([0-9a-f]{6,})$')
+        seen = {}
+        con = sqlite3.connect('file:%s?mode=ro' % RADIO_TRACKS.replace('\\', '/'), uri=True)
+        for (title,) in con.execute('SELECT title FROM tracks'):
+            m = pat.match(title or '')
+            if not m:
+                continue
+            seen.setdefault(m.group(2).strip().upper(), set()).add(m.group(1).strip())
+        con.close()
+        for key, names in seen.items():
+            if len(names) == 1:
+                _SONG_STATION[key] = next(iter(names))[:28]
+        log('song station db', len(_SONG_STATION),
+            'multi', len(seen) - len(_SONG_STATION))
+    except Exception as exc:
+        log('song station db failed', repr(exc)[:80])
+    # 补一层网上整理的曲目表（GTA Wiki），只补电台库里没有的歌，已有的以库为准
+    try:
+        import json as _json
+        with open(os.path.join(HERE, 'song_station_web.json'), encoding='utf-8') as fh:
+            web = (_json.load(fh) or {}).get('map') or {}
+        add = 0
+        for key, name in web.items():
+            k = (key or '').strip().upper()
+            if k and k not in _SONG_STATION and name:
+                _SONG_STATION[k] = str(name)[:28]
+                add += 1
+        log('song station web', len(web), 'added', add,
+            'total', len(_SONG_STATION))
+    except (OSError, ValueError) as exc:
+        log('song station web failed', repr(exc)[:60])
+    return _SONG_STATION
+
+
+def music_key_map():
+    """music 库的 audio_id -> title_key（如 562b6808 -> THE_FLAME）。"""
+    if _MUSIC_KEY:
+        return _MUSIC_KEY
+    try:
+        import sqlite3
+        con = sqlite3.connect('file:%s?mode=ro' % MUSIC_TRACKS.replace('\\', '/'), uri=True)
+        for aid, info in con.execute('SELECT id, info FROM tracks'):
+            try:
+                d = json.loads(info or '{}')
+            except ValueError:
+                continue
+            key = ((d.get('game_recording') or {}).get('title_key') or '').strip().upper()
+            if key:
+                _MUSIC_KEY[aid] = key
+        con.close()
+        log('music key db', len(_MUSIC_KEY))
+    except Exception as exc:
+        log('music key db failed', repr(exc)[:80])
+    return _MUSIC_KEY
+
+DEFAULTS = dict(
+    device='auto', auto_device=True, hold=2.4, font='Microsoft YaHei', color='#ffffff',
+    size=26, visible=True, offset_ms=0, music=True, caption=True, status=False,
+    game_only=True, game_process='larp,game_scarlett_master', align='right',
+    last_station='',
+    bars={k: dict(x=0, y=0, w=BAR_WIDTH[k], scale=1.0, lines=BAR_LINES[k],
+                   on=True, placed=False, color='')
+          for k in BAR_KEYS})
+
+MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, WM_HOTKEY = 0x0001, 0x0002, 0x4000, 0x0312
+VK = dict(f1=0x70, f3=0x72, up=0x26, down=0x28, left=0x25, right=0x27)
+# Ctrl+F1 编辑布局 / Ctrl+F3 显隐；字号键是 Ctrl+Alt+↑↓；启动器只能手点
+VK_MODS = dict(f1=MOD_CONTROL, f3=MOD_CONTROL,
+               up=MOD_CONTROL | MOD_ALT, down=MOD_CONTROL | MOD_ALT,
+               left=MOD_CONTROL | MOD_ALT, right=MOD_CONTROL | MOD_ALT)
+
+FOCUS = '#4c8bf5'
+LAUNCHER_EXE = os.path.join(HERE, 'FishSub启动器.exe')
+LAUNCHER_TITLE = 'FishSub 启动器'
+
+
+def launcher_windows():
+    """所有标题是「FishSub 启动器」的顶层窗口 [(hwnd, pid)]。"""
+    u = ctypes.windll.user32
+    out = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def cb(hwnd, _):
+        n = u.GetWindowTextLengthW(hwnd)
+        if n:
+            buf = ctypes.create_unicode_buffer(n + 1)
+            u.GetWindowTextW(hwnd, buf, n + 1)
+            if buf.value == LAUNCHER_TITLE:
+                pid = ctypes.c_ulong()
+                u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                out.append((hwnd, pid.value))
+        return True
+
+    u.EnumWindows(cb, None)
+    return out
+
+
+def kill_extra_launchers(keep=1):
+    """留下最新（pid 最大）的 keep 个，其余强杀，返回杀掉的数量。"""
+    wins = sorted(launcher_windows(), key=lambda x: x[1], reverse=True)
+    gone = 0
+    for hwnd, pid in wins[keep:]:
+        try:
+            subprocess.run(['taskkill', '/PID', str(pid), '/F'],
+                           capture_output=True, creationflags=0x08000000)
+            gone += 1
+            log('launcher kill dup', pid)
+        except OSError as exc:
+            log('launcher kill failed', pid, repr(exc))
+    return gone
+
+
+def open_launcher():
+    """右键菜单「启动器…」：显示/隐藏启动器，多余的实例顺手清掉。"""
+    try:
+        u = ctypes.windll.user32
+        kill_extra_launchers()
+        h = u.FindWindowW(None, LAUNCHER_TITLE)
+        if h:
+            if u.IsWindowVisible(h):
+                u.ShowWindow(h, 0)      # SW_HIDE
+                log('launcher hide')
+            else:
+                u.ShowWindow(h, 9)      # SW_RESTORE
+                u.SetForegroundWindow(h)
+                log('launcher show')
+            return
+        subprocess.Popen([LAUNCHER_EXE], cwd=HERE, creationflags=0x08000000)
+        log('launcher spawn')
+    except OSError as exc:
+        log('launcher open failed', repr(exc))
+
+
+_ROTATE = [True]
+
+
+def log(*parts):
+    try:
+        if _ROTATE[0]:
+            _ROTATE[0] = False
+            try:
+                if os.path.getsize(LOG_PATH) > 8 * 1024 * 1024:     # 8MB 就轮转一份
+                    old = LOG_PATH + '.1'
+                    if os.path.exists(old):
+                        os.remove(old)
+                    os.replace(LOG_PATH, old)
+            except OSError:
+                pass
+        with open(LOG_PATH, 'a', encoding='utf-8') as fh:
+            fh.write(time.strftime('%H:%M:%S ') + ' '.join(str(p) for p in parts) + '\n')
+    except OSError:
+        pass
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [('Data1', ctypes.c_ulong), ('Data2', ctypes.c_ushort),
+                ('Data3', ctypes.c_ushort), ('Data4', ctypes.c_ubyte * 8)]
+
+
+def _guid(text):
+    g = _GUID()
+    ctypes.windll.ole32.CLSIDFromString(ctypes.c_wchar_p(text), ctypes.byref(g))
+    return g
+
+
+_CLSID_MMDE = _guid('{BCDE0395-E52F-467C-8E3D-C4579291692E}')
+_IID_MMDE = _guid('{A95664D2-9614-4F35-A746-DE8DB63617E6}')
+
+
+def _vfn(obj, index, restype, *argtypes):
+    vt = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vt[index])
+
+
+def default_render_id():
+    """当前默认播放设备（eRender/eConsole）的端点 ID。
+
+    只走 COM 的 IMMDeviceEnumerator，不开音频流 —— 进程里反复 PyAudio() 会把
+    整个进程卡死，这条路径只读注册表级别的端点信息，安全。
+    """
+    try:
+        ole32 = ctypes.windll.ole32
+        ole32.CoInitializeEx(None, 0)
+        enum = ctypes.c_void_p()
+        hr = ole32.CoCreateInstance(ctypes.byref(_CLSID_MMDE), None, 1,
+                                    ctypes.byref(_IID_MMDE), ctypes.byref(enum))
+        if hr != 0:
+            return ''
+        dev = ctypes.c_void_p()
+        get = _vfn(enum, 4, ctypes.c_long, ctypes.c_int, ctypes.c_int,
+                   ctypes.POINTER(ctypes.c_void_p))
+        try:
+            if get(enum, 0, 0, ctypes.byref(dev)) != 0 or not dev.value:
+                return ''
+            pid = ctypes.c_wchar_p()
+            _vfn(dev, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_wchar_p))(dev, ctypes.byref(pid))
+            out = pid.value or ''
+            ole32.CoTaskMemFree(pid)
+            return out
+        finally:
+            if dev.value:
+                _vfn(dev, 2, ctypes.c_ulong)(dev)
+            if enum.value:
+                _vfn(enum, 2, ctypes.c_ulong)(enum)
+    except Exception:                                   # noqa: BLE001
+        return ''
+
+
+def deep_defaults():
+    return json.loads(json.dumps(DEFAULTS))
+
+
+def front_exe():
+    """当前前台窗口的 exe 文件名（小写，不含路径）。失败返回 ''。"""
+    try:
+        u = ctypes.windll.user32
+        k = ctypes.windll.kernel32
+        hwnd = u.GetForegroundWindow()
+        if not hwnd:
+            return ''
+        pid = ctypes.c_ulong(0)
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        h = k.OpenProcess(0x1000, False, pid.value)      # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ''
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = ctypes.c_ulong(1024)
+            if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value).lower()
+            return ''
+        finally:
+            k.CloseHandle(h)
+    except Exception:
+        return ''
+
+
+STOP_FLAG = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'stop.flag')
+_FE = {'t': 0.0, 'ok': True, 'name': ''}
+
+
+def in_game():
+    """只在游戏窗口在前台时返回 True（每 0.25 秒最多探一次）。"""
+    if not conf.get('game_only', True):
+        return True
+    now = time.monotonic()
+    if now - _FE['t'] > 0.25:          # 切窗后最多 0.25 秒就收，别在别人窗口上挂一秒
+        _FE['t'] = now
+        _FE['name'] = front_exe()
+        games = [x.strip().lower() for x in str(conf.get('game_process', '')).split(',') if x.strip()]
+        _FE['ok'] = bool(_FE['name']) and any(g in _FE['name'] for g in games)
+    return _FE['ok']
+
+
+def vrect():
+    """整块虚拟桌面 (x, y, w, h)。多屏时副屏可能是负数坐标。"""
+    try:
+        u = ctypes.windll.user32
+        vx, vy = u.GetSystemMetrics(76), u.GetSystemMetrics(77)
+        vw, vh = u.GetSystemMetrics(78), u.GetSystemMetrics(79)
+        if vw > 0 and vh > 0:
+            return vx, vy, vw, vh
+    except Exception:
+        pass
+    try:
+        u = ctypes.windll.user32
+        return 0, 0, u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+    except Exception:
+        return 0, 0, 1920, 1080
+
+
+def load_conf():
+    conf = deep_defaults()
+    try:
+        with open(CONF_PATH, encoding='utf-8') as fh:
+            loaded = json.load(fh)
+    except (OSError, ValueError):
+        return conf
+    if not isinstance(loaded, dict):
+        return conf
+    for k in DEFAULTS:
+        if k not in loaded:
+            continue
+        if k == 'bars' and isinstance(loaded['bars'], dict):
+            for bk, bv in loaded['bars'].items():
+                if bk in conf['bars'] and isinstance(bv, dict):
+                    conf['bars'][bk].update({kk: vv for kk, vv in bv.items()
+                                             if kk in conf['bars'][bk]})
+        else:
+            conf[k] = loaded[k]
+    return conf
+
+
+_CONF_WRITTEN = [0.0]      # 自己写盘的时间戳，用来忽略"自己触发的热重载"
+
+
+def _merge_in(dst, src, skip):
+    """把 src 递归合进 dst，保持 dst 里 dict 的对象身份（bar.cfg 指向它，不能换）。"""
+    for k, v in src.items():
+        if k in skip:
+            continue
+        cur = dst.get(k)
+        if isinstance(v, dict) and isinstance(cur, dict):
+            _merge_in(cur, v, ())
+        else:
+            dst[k] = v
+
+
+def save_conf(conf, keys=None):
+    """写回配置。
+
+    keys 给定时只认这几个键是自己的，其余键以磁盘上的为准并就地合并 ——
+    启动器（_conf.py）也写同一份 config.json，整份覆盖会把对方刚改的值吃掉
+    （踩过：改完停留被主程序写 last_station 时改回去）。
+    合并不替换字典对象：bar.cfg 指向 conf['bars'][key]，换对象等于把拖拽结果丢掉。
+    """
+    try:
+        disk = None
+        try:
+            with open(CONF_PATH, encoding='utf-8') as fh:
+                disk = json.load(fh)
+        except (OSError, ValueError):
+            disk = None
+        # 启动器还有自己的键（gta=GTA 启动程序路径 等），主程序不认识它们；
+        # 整份覆盖会把它们抹掉，所以磁盘上有、内存里没有的键一律补回来。
+        if isinstance(disk, dict):
+            for dk, dv in disk.items():
+                if dk not in conf:
+                    conf[dk] = dv
+        # color / anchor 只有启动器写：不管这次保存带不带 keys，都以磁盘为准，
+        # 否则任何一次 save_conf(conf) 都会把刚选的色覆盖回空。
+        if isinstance(disk, dict):
+            dbars = disk.get('bars') or {}
+            for bk, bv in (conf.get('bars') or {}).items():
+                dv = dbars.get(bk) or {}
+                if isinstance(bv, dict) and isinstance(dv, dict):
+                    for kk in ('color', 'anchor'):
+                        if kk in dv:
+                            bv[kk] = dv.get(kk) or ''
+        if keys:
+            if isinstance(disk, dict):
+                _merge_in(conf, disk, set(keys))
+                if 'bars' in keys:
+                    # 颜色/描边这类字段归启动器写，我们内存里没有就沿用磁盘上的
+                    dbars = disk.get('bars') or {}
+                    for bk, bv in (conf.get('bars') or {}).items():
+                        dv = dbars.get(bk) or {}
+                        if isinstance(bv, dict) and isinstance(dv, dict):
+                            for kk in ('color', 'anchor'):
+                                # 这两个键只有启动器写，磁盘永远权威，避免改了又被写回
+                                if kk in dv:
+                                    bv[kk] = dv.get(kk) or ''
+        with open(CONF_PATH, 'w', encoding='utf-8') as fh:
+            json.dump(conf, fh, ensure_ascii=False, indent=1)
+        try:
+            _CONF_WRITTEN[0] = os.path.getmtime(CONF_PATH)
+        except OSError:
+            pass
+    except OSError as exc:
+        log('save conf failed', exc)
+
+
+conf = load_conf()
+
+
+def clock_us():
+    return time.perf_counter_ns() // 1000
+
+
+def resample(x, src, dst):
+    if src == dst or len(x) == 0:
+        return x.astype(np.float32, copy=False)
+    n = max(1, int(round(len(x) * dst / src)))
+    idx = np.linspace(0.0, len(x) - 1.0, n)
+    return np.interp(idx, np.arange(len(x), dtype=np.float64), x).astype(np.float32)
+
+
+# ---------------------------------------------------------------- 设备探测
+def list_devices():
+    """枚举所有回环设备。默认播放设备的回环排第一位（auto 就取它）。
+
+    原来按索引第一台取，结果笔记本 HDMI（Mi Monitor）排在前面，
+    而声音其实走耳机，抓到的是一路静音 —— 引擎永远 SEARCHING、一条字幕都不出。
+    """
+    out = []
+    try:
+        pya = pyaudiowpatch.PyAudio()
+    except OSError as exc:
+        log('audio init failed', exc)
+        return out
+    default = ''
+    try:
+        for d in pya.get_loopback_device_info_generator():
+            name = re.sub(r'\s+', ' ', d.get('name', ''))
+            out.append(('loopback:%d' % d['index'], name,
+                        int(d.get('defaultSampleRate') or 0),
+                        int(d.get('maxInputChannels') or 0)))
+        try:
+            dflt = pya.get_default_wasapi_loopback()
+            default = 'loopback:%d' % dflt['index']
+        except (OSError, LookupError):
+            default = ''
+    except (OSError, LookupError) as exc:
+        log('enum failed', exc)
+    finally:
+        pya.terminate()
+    if default:
+        out.sort(key=lambda x: 0 if x[0] == default else 1)
+        log('default loopback', default, out[0][1][:40] if out else '')
+    return out
+
+
+def probe_devices():
+    return list_devices()
+
+
+# ---------------------------------------------------------------- 引擎
+def _norm_name(text):
+    return re.sub(r'\s+', ' ', (text or '')).strip().lower()
+
+
+def _strip_loopback(name):
+    return re.sub(r'\s*\[loopback\]\s*$', '', _norm_name(name), flags=re.I)
+
+
+def default_loopback_index(pya):
+    """默认播放设备的回环。三种拿法依次退：官方接口 → 默认输出同名匹配 → 名字前缀匹配。"""
+    try:
+        dflt = pya.get_default_wasapi_loopback()
+        if dflt is not None:
+            return int(dflt['index'])
+    except Exception:                                  # noqa: BLE001
+        pass
+    target = ''
+    try:
+        spk = pya.get_default_wasapi_output()
+        if spk is not None:
+            target = _strip_loopback(spk.get('name'))
+    except Exception:                                  # noqa: BLE001
+        target = ''
+    cand = []
+    try:
+        for d in pya.get_loopback_device_info_generator():
+            cand.append((int(d['index']), _strip_loopback(d.get('name'))))
+    except Exception:                                  # noqa: BLE001
+        return None
+    if target:
+        for idx, name in cand:
+            if name == target:
+                return idx
+        for idx, name in cand:
+            if target[:16] and (target[:16] in name or name[:16] in target):
+                return idx
+    # 兜底：跳过明显是显示器/虚拟线的，取第一台真实扬声器回环
+    for idx, name in cand:
+        if not any(bad in name for bad in ('nvidia', 'hdmi', 'mi monitor', 'virtual')):
+            return idx
+    return cand[0][0] if cand else None
+
+
+def pick_loopback(pya, want='auto'):
+    """把配置里的设备说明换算成真实的回环设备 index。"""
+    want = (want or 'auto').strip()
+    try:
+        devices = {int(d['index']): d for d in pya.get_loopback_device_info_generator()}
+    except Exception:                                  # noqa: BLE001
+        devices = {}
+    if want.startswith('loopback:'):
+        try:
+            idx = int(want.split(':', 1)[1])
+        except ValueError:
+            idx = -1
+        if idx in devices:
+            return idx, devices[idx]
+        log('device gone, fallback to default', want)
+    elif want.lower() not in ('', 'auto'):
+        key = _norm_name(want)
+        for idx, d in devices.items():
+            if key and key in _norm_name(d.get('name')):
+                return idx, d
+    idx = default_loopback_index(pya)
+    if idx in devices:
+        return idx, devices[idx]
+    return (min(devices) if devices else None), (devices.get(min(devices)) if devices else None)
+
+
+def probe_rms(pya, index, seconds=0.5):
+    """开 0.5 秒听一下这台回环有没有声音，用来在"默认设备是静音"时自动换一台。"""
+    try:
+        info = pya.get_device_info_by_index(index)
+        rate = int(info.get('defaultSampleRate') or 48000)
+        chans = max(1, int(info.get('maxInputChannels') or 2))
+        block = max(256, rate // 10)
+        st = pya.open(format=pyaudiowpatch.paFloat32, channels=chans, rate=rate,
+                      input=True, input_device_index=index,
+                      frames_per_buffer=block)
+    except Exception as exc:                           # noqa: BLE001
+        log('probe failed', index, type(exc).__name__, exc)
+        return 0.0
+    peak = 0.0
+    try:
+        for _ in range(max(1, int(seconds * 10))):
+            buf = st.read(block, exception_on_overflow=False)
+            y = np.frombuffer(buf, dtype=np.float32)
+            if y.size:
+                peak = max(peak, float(np.abs(y).max()))
+    except Exception:                                  # noqa: BLE001
+        pass
+    finally:
+        try:
+            st.stop_stream()
+            st.close()
+        except Exception:                              # noqa: BLE001
+            pass
+    return peak
+
+
+def best_loopback(pya, skip=None):
+    """听一遍所有回环设备，返回声音最大的那台 (index, peak)。"""
+    best = (None, 0.0)
+    try:
+        infos = [(int(d['index']), d) for d in pya.get_loopback_device_info_generator()]
+    except Exception:                                  # noqa: BLE001
+        return best
+    for idx, info in infos:
+        if idx == skip:
+            continue
+        peak = probe_rms(pya, idx)
+        log('probe', 'loopback:%d' % idx, (_norm_name(info.get('name')) or '')[:32],
+            '%.3f' % peak)
+        if peak > best[1]:
+            best = (idx, peak)
+    return best
+
+
+# ---------------------------------------------------------------- 引擎
+
+
+class Engine:
+    """把回环音频打成 VASR 帧喂给 gamesub worker，事件进队列。"""
+
+    def __init__(self):
+        self.proc = None
+        self.alive = False
+        self.device = None
+        self.events = queue.Queue()
+        self.stream = None
+        self._auto_switch_done = False
+        self.level = 0.0        # 当前抓到的声音大小（0~1，带衰减），给看门狗判断"有没有声音"
+
+        self.gen = 0            # 每次 start() 加一，旧的音频/读线程看到代次变了就退场
+
+    def log(self, *parts):
+        log('[engine]', *parts)
+
+    def start(self, device):
+        self.stop()
+        self.device = device or 'auto'
+        env = dict(os.environ)
+        env['PYTHONPATH'] = APP + os.pathsep + LIBS
+        env['PYTHONUTF8'] = '1'
+        env['PYTHONIOENCODING'] = 'utf-8'
+        env['GAMESUB_LOOPBACK'] = '0'
+        if USE_WORKER:
+            cmd = [RUNTIME, '-X', 'utf8', '-u', '-m', 'gamesub',
+                   '--resources', RES_DIR, '--language', 'zh-Hans', 'veyra-worker']
+        else:
+            cmd = [RUNTIME, '-X', 'utf8', '-u', '-m', 'gamesub',
+                   '--db', DB, '--config', CFG, 'listen',
+                   '--device', self.device if str(self.device).startswith('loopback:')
+                   else self._first_loopback(), '--json', '--no-web']
+        try:
+            self.proc = subprocess.Popen(
+                cmd, cwd=HERE, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, env=env,
+                creationflags=0x08000000, bufsize=0)
+        except OSError as exc:
+            self.log('spawn failed', exc)
+            return False
+        self.alive = True
+        self.gen += 1
+        my = self.gen
+        threading.Thread(target=self._reader, args=(my,), daemon=True).start()
+        if USE_WORKER:
+            threading.Thread(target=self._audio, args=(my,), daemon=True).start()
+        self.log('worker', self.proc.pid, 'device', self.device)
+        return True
+
+    def stop(self):
+        self.alive = False
+        proc, self.proc = self.proc, None
+        if proc is not None:
+            try:
+                self._send(F_QUIT, b'', 0)
+            except Exception:
+                pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        stream, self.stream = self.stream, None
+        if stream is not None:
+            try:
+                stream.stop_stream()
+                stream.close()
+            except Exception:
+                pass
+
+    def _send(self, kind, payload=b'', playout=0, epoch=1):
+        proc = self.proc
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.stdin.write(HEADER.pack(MAGIC, kind, epoch, int(playout),
+                                         len(payload), 0) + payload)
+            proc.stdin.flush()
+        except (OSError, ValueError):
+            pass
+
+    def _first_loopback(self):
+        for dev, _name, _rate, _ch in list_devices():
+            return dev
+        return 'loopback:0'
+
+    def _config(self):
+        payload = dict(
+            protocol=2, sample_rate=SR, channels=1, channel_mask=4,
+            sample_format='f32le', offset_ms=int(conf.get('offset_ms', 0)),
+            npc_mode='precision', npc_mode_revision=0,
+            caption_size=1, caption_position=1,
+            radio_label='', podcast_label='')
+        try:
+            body = json.dumps(payload).encode('utf-8')
+        except (TypeError, ValueError):
+            body = b'{}'
+        self._send(F_CONFIG, body, 0)
+
+    def _reader(self, my=None):
+        proc = self.proc
+        if proc is None:
+            return
+        for raw in proc.stdout:
+            if my is not None and self.gen != my:
+                break
+            try:
+                ev = json.loads(raw.decode('utf-8', 'replace'))
+            except ValueError:
+                continue
+            if isinstance(ev, dict) and (ev.get('event') or ev.get('state')):
+                self.events.put(ev)
+        self.log('worker exited', proc.poll())
+
+    def _audio(self, my=None):
+        pya = None
+        try:
+            pya = pyaudiowpatch.PyAudio()
+            idx, info = pick_loopback(pya, self.device or 'auto')
+            if info is None or idx is None:
+                self.log('no loopback device')
+                return
+            self.device = 'loopback:%d' % idx
+            rate = int(info['defaultSampleRate'])
+            channels = max(1, int(info['maxInputChannels']))
+            block = max(256, rate // 10)
+            self.log('open', self.device, info.get('name'), rate, channels)
+            stream = pya.open(format=pyaudiowpatch.paFloat32, channels=channels,
+                              rate=rate, input=True,
+                              input_device_index=info['index'],
+                              frames_per_buffer=block)
+            self.stream = stream
+            self._config()
+            opened = time.monotonic()
+            peak = 0.0
+            while self.alive and (my is None or self.gen == my):
+                buf = stream.read(block, exception_on_overflow=False)
+                y = np.frombuffer(buf, dtype=np.float32)
+                if y.size:
+                    peak = max(peak, float(np.abs(y).max()))
+                    self.level = max(float(np.abs(y).max()), self.level * 0.85)
+                if (not self._auto_switch_done and conf.get('auto_device', True)
+                        and time.monotonic() - opened > 5.0 and peak < 0.004):
+                    # 默认那台是静音的（HDMI/显示器），换到真出声的那台
+                    self._auto_switch_done = True
+                    other, other_peak = best_loopback(pya, skip=idx)
+                    if other is not None and other_peak > max(0.01, peak * 4):
+                        self.log('auto switch', 'loopback:%d' % other,
+                                 'peak %.3f' % other_peak)
+                        self.device = 'loopback:%d' % other
+                        try:
+                            stream.stop_stream()
+                            stream.close()
+                        except Exception:
+                            pass
+                        self.stream = None
+                        self.gen += 1
+                        threading.Thread(target=self.start, args=(self.device,),
+                                         daemon=True).start()
+                        return
+                if channels > 1 and y.size % channels == 0:
+                    y = y.reshape(-1, channels).mean(axis=1)
+                y = resample(y, rate, SR)
+                if y.size == 0 or not np.isfinite(y).all():
+                    continue
+                self._send(F_AUDIO,
+                           np.ascontiguousarray(y, dtype='<f4').tobytes(),
+                           clock_us())
+        except Exception as exc:  # noqa: BLE001  音频线程不能静默死
+            self.log('audio failed', type(exc).__name__, exc)
+        finally:
+            if my is not None and self.gen != my:
+                return                  # 已经被新的一代接管，别去关新流
+            if self.stream is not None:
+                try:
+                    self.stream.close()
+                except Exception:
+                    pass
+                self.stream = None
+            if pya is not None:
+                try:
+                    pya.terminate()
+                except Exception:
+                    pass
+
+
+# ---------------------------------------------------------------- 单条字幕窗
+KIND_PX = {'t': 0.56, 'c': 1.0, 'e': 0.72}
+KIND_FG = {'t': '#ff9ec7', 'c': '#ffffff', 'e': '#cfd8e3'}
+
+SAMPLE = {
+    # 歌名行也要占位，否则布局里量到的高度比游戏里矮一行
+    'music': [('歌名 · 歌手', 't'), ('上一句歌词', 'e'), ('当前这一句歌词', 'c'),
+              ('the current lyric line', 'e'), ('下一句歌词', 'e')],
+    'radio': [('电台', 't'), ('你越伤心，我们越好听。', 'c'),
+              ('The sadder you are, the better we sound.', 'e')],
+    'npc': [('路人', 't'), ('这条街上谁不认识我？', 'c'),
+            ("Who on this street doesn't know me?", 'e')],
+    'station': [('雷奥奈达爵士电台', 'c')],
+    'policehud': [('警情', 't'),
+                  ('外观 白人男性 · 30多岁 · 健壮 · 上装 蓝色短袖衬衫', 'e'),
+                  ('单位 战术单位 在途 · 空中单位 在途', 'e'),
+                  ('最后位置 墨水人鱼 · 威胁 可能携带武器', 'e'),
+                  ('调度中心，各单位正在部署路障。', 'c')],
+}
+
+
+class Bar:
+    """一条独立的置顶透明字幕窗。位置 / 宽度 / 缩放 / 行数各自独立。"""
+
+    def __init__(self, root, key):
+        self.root = root
+        self.key = key
+        self.cfg = conf['bars'][key]
+        self.labels = []
+        self.lines = []
+        self.until = 0.0
+        self._shown = False
+        self._ov_item = None
+        self._police_status = None
+        self._police_stamp = 0.0
+        self._police_subj = ''
+        self._police_place = ''
+        self._police_report = ''
+        self._police_keep = {}
+        self._police_gen = 0
+        self._depl_gen = {}
+        self._case_stamp = 0.0
+        self._police_ui_ts = 0.0
+        self._police_open_key = None
+        self._police_phase = ''
+        self.config_mode = False
+        self.drag = None
+        self.w = 600
+        self.h = 200
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        self.win.attributes('-topmost', True)
+        self.win.attributes('-transparentcolor', TRANSPARENT)
+        self.win.configure(bg=TRANSPARENT, highlightthickness=0)
+        self.panel = tk.Frame(self.win, bg=TRANSPARENT)
+        self.panel.pack(fill='both', expand=True)
+        self.layout()
+
+    # ---- 尺寸
+    def s(self):
+        return max(1.0, self.root.winfo_fpixels('1i') / 96.0)
+
+    def px(self):
+        s = self.s()
+        return max(12, int(round(float(conf['size']) * s * float(self.cfg['scale']))))
+
+    def layout(self, auto=True):
+        for lb in self.labels:
+            lb.destroy()
+        self.labels = []
+        for sh in getattr(self, 'shadows', []):
+            try:
+                sh.destroy()
+            except tk.TclError:
+                pass
+        self.shadows = []
+        s = self.s()
+        px = self.px()
+        lines = max(1, min(6, int(self.cfg['lines'])))
+        line_h = max(px + 4, int(px * 1.28))
+        self.w = int(max(200, int(self.cfg['w'])) * s * float(self.cfg['scale']))
+        self.full_w = self.w          # 条身最多这么宽，实际宽度按文字收紧
+        self.h = line_h * lines + int(2 * s)   # 只留 2px 防边缘抗锯齿裁切，不再留 8px 空档
+        vx, vy, sw, sh = vrect()
+        if auto and not self.cfg.get('placed'):
+            # 默认位置按主屏算（多屏时虚拟桌面横跨两块，居中会落到中间缝上）
+            self.place_default(self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+            self.cfg['placed'] = True
+        x = int(self.cfg.get('x', 0))
+        x = min(max(vx, x), max(vx, vx + sw - self.w))
+        self.cfg['x'] = x
+        # 贴底是「结果」不是「开关」：只有当前 y 本身就压在下边缘时才钉底，
+        # 否则一律用拖出来的 y。这样把条拖到中间后，重新排版不会再被拽回底部。
+        _y = int(self.cfg['y'])
+        if _y + self.h >= vy + sh - 8:
+            y = vy + sh - self.h
+        else:
+            y = min(max(vy, _y), vy + sh - self.h)
+        if int(self.cfg['y']) != y:
+            self.cfg['y'] = y
+        self.win.geometry('%dx%d+%d+%d' % (self.w, self.h, x, y))
+        bg = '#161d2b' if self.config_mode else TRANSPARENT
+        al = 'right' if self.key == 'music' else 'center'
+        anc = {'left': 'w', 'center': 'center', 'right': 'e'}.get(al, 'e')
+        jus = {'left': 'left', 'center': 'center', 'right': 'right'}.get(al, 'right')
+        self.shadows = []
+        for i in range(lines):
+            sh = tk.Label(self.panel, bg=bg, fg='#000000',
+                          font=(conf['font'], -px, 'bold'), justify=jus,
+                          wraplength=0, anchor=anc)
+            for _dx, _dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                sh.place(x=_dx, y=i * line_h + _dy, width=self.w, height=line_h)
+            self.shadows.append(sh)
+            lb = tk.Label(self.panel, bg=bg, fg=conf['color'],
+                          font=(conf['font'], -px, 'bold'), justify=jus,
+                          wraplength=0, anchor=anc)
+            lb.place(x=0, y=i * line_h, width=self.w, height=line_h)
+            self.labels.append(lb)
+        self.lines = [('', 'e')] * lines
+        self.apply()
+        if self.config_mode:
+            self.bind_drag()
+            self.show_sample()
+        log('layout', self.key, '%dx%d+%d+%d' % (self.w, self.h, x, y),
+            'px=%d lines=%d scale=%.2f' % (px, lines, float(self.cfg['scale'])))
+
+    def texts_now(self):
+        return [t for t, _ in (self.lines or []) if t]
+
+    def place_default(self, sw, sh):
+        s = self.s()
+        slot = {'music': 330, 'radio': 150, 'npc': 56, 'station': 305, 'policehud': 0}[self.key]
+        if self.key == 'policehud':
+            self.cfg['x'] = int((sw - self.w) // 2)        # 警情面板：顶部整条
+        elif self.key == 'music':
+            self.cfg['x'] = int(sw - self.w - 40 * s)      # 歌词贴右边
+        else:
+            self.cfg['x'] = int((sw - self.w) // 2)        # 电台 / 路人居中
+        self.cfg['ax'] = (self.cfg['x'] + self.w) if self.key == 'music' \
+            else (self.cfg['x'] + self.w // 2)
+        self.cfg['y'] = int(46 * s) if self.key == 'policehud' else int(sh - self.h - slot * s)
+
+    def _wrap_px(self, text, px, room, bold):
+        """按像素宽度折行：中文按字断，英文按词断（词太长才退化成按字断）。"""
+        import re as _re
+        text = (text or '').strip()
+        if not text:
+            return ['']
+        if OVERLAY is None:
+            return [text]
+        if OVERLAY.text_width(text, px, bold) <= room:
+            return [text]
+
+        tokens = _re.findall(r"[A-Za-z0-9'’\-\.]+\s*|\s+|[^\s]", text)
+        out, cur = [], ''
+        for tk in tokens:
+            if not tk:
+                continue
+            probe = cur + tk
+            if cur and OVERLAY.text_width(probe, px, bold) > room:
+                out.append(cur.rstrip())
+                cur = tk.lstrip()
+                # 单个词就超宽：按字硬切
+                while cur and OVERLAY.text_width(cur, px, bold) > room:
+                    cut = len(cur)
+                    while cut > 1 and OVERLAY.text_width(cur[:cut], px, bold) > room:
+                        cut -= 1
+                    out.append(cur[:cut])
+                    cur = cur[cut:]
+            else:
+                cur = probe
+        if cur.strip():
+            out.append(cur.rstrip())
+        # 悬挂标点：尾巴上只剩逗号句号这类标点时，挂回上一行，不单占一行
+        if len(out) > 1 and out[-1] and all(ch in '，。！？、；：,.' for ch in out[-1].strip()):
+            out[-2] = (out[-2] + out[-1]).rstrip()
+            out.pop()
+        return out or [text]
+
+    def apply(self):
+        s = self.s()
+        base = self.px()
+        fam = conf['font']
+        al = 'right' if self.key == 'music' else 'center'
+        jus = {'left': 'left', 'center': 'center', 'right': 'right'}.get(al, 'right')
+        pad = int(44 * s)
+        full = max(200, getattr(self, 'full_w', self.w))
+        # 电台/路人/警情是居中的，两侧各让出一字多的空档；歌词右对齐只放宽左侧
+        # 居中三条（电台/路人/警情）两侧各多给两字半的空档
+        extra = 0 if self.key == 'music' else int(7.2 * base)
+        room = max(80, full - pad + extra)
+        room = min(room, vrect()[2] - 60)
+        # 折行判定再宽松一点：多塞一两个字，避免「就差一个中文」整句掉到第二行
+        wrap_room = max(120, int(room * 1.07) + int(14 * s))
+
+        def font_for(px, kind):
+            return tkfont.Font(family=fam, size=-px,
+                               weight='bold' if kind == 'c' else 'normal')
+
+        def px_of(kind):
+            return max(13, int(round(base * KIND_PX.get(kind, 0.7))))
+
+        own = (self.cfg.get('color') or '').strip()
+
+        def fg_for(kind):
+            # 自定义颜色只作用这条的主行；上一句/英文原文/标签保持默认
+            if kind == 'c':
+                return own or conf['color']
+            return KIND_FG.get(kind, '#cfd8e3')
+
+        sizes = []
+        for lb, (text, kind) in zip(self.labels, self.lines):
+            text = text or ''
+            px = px_of(kind)
+            f = font_for(px, kind)
+            # 不缩字号：量出这行要占几行，多出来的按行折行（字号保持档位不变）
+            wid = f.measure(text) if text else 0
+            # 只在这里算一次折行，绘制端直接用结果，避免两套量宽（Tk / GDI）在边界上打架
+            chunks = self._wrap_px(text, px, wrap_room, kind == 'c') if (text and wid > wrap_room) else [text or '']
+            nlines = len(chunks)
+            wrap = nlines > 1
+            fg = fg_for(kind)
+            lb.configure(text=text, fg=fg, justify=jus,
+                         wraplength=(wrap_room if wrap else 0),
+                         font=(fam, -px, 'bold' if kind == 'c' else 'normal'))
+            sizes.append((px, kind, text, wrap, f.metrics('linespace'), nlines, chunks))
+
+        # 紧凑行距：按各自字高排，整体在窗内垂直居中；换行的行按实际行数占高
+        gaps = []
+        for (px, kind, _t, _wrap, _ls, nlines, _ch) in sizes:
+            if kind in ('t', 'c'):
+                g = int(px * 1.24)
+            else:
+                g = int(px * 1.30)
+            gaps.append(g * max(1, nlines))
+        last = -1
+        for _i, _t in enumerate(self.lines[:len(self.labels)]):
+            if (_t[0] or '').strip():
+                last = _i
+        if last >= 0:
+            # 末行按字体真实行高（含下伸部），字完整、底边不切
+            gaps[last] = max(13, int(sizes[last][4]))
+
+        shown_total = 0
+        for _i, _g in enumerate(gaps[:len(self.labels)]):
+            if (self.lines[_i][0] or '').strip():
+                shown_total += _g
+        total = shown_total
+        if total:
+            # 窗口高度只包住实际用到的行：多出来的空行不再留成黑带
+            want = total
+            if abs(want - self.h) > 2:
+                geo = self.win.geometry().split('+')
+                x = int(geo[1]) if len(geo) > 2 else 0
+                y = int(geo[2]) if len(geo) > 2 else 0
+                _vx, _vy, _vw, sh = vrect()
+                # 贴底的条：底边钉住、往上收（这样它始终压着屏幕最下沿，
+                # 不会把游戏原生字幕的可见区域让出来又挡住）；
+                # 没贴底的条：顶边钉住、往下收。
+                if y + self.h >= sh - 8:
+                    y = max(0, sh - want)
+                    self.cfg['y'] = y
+                else:
+                    y = max(0, y)
+                self.h = want
+                self._fit_h = self.h
+                self.win.geometry('%dx%d+%d+%d' % (self.w, self.h, x, y))
+                self.win.update_idletasks()
+        # 条身只包住实际文字：闪烁/重合成的面积跟着变小，字一个不动
+        need = 0
+        for _px, _kind, _text, _wrap, _ls, _nl, _ch in sizes:
+            if not (_text or '').strip():
+                continue
+            _wp = font_for(_px, _kind).measure(_text)
+            if _wrap:
+                _wp = min(room, _wp)
+            need = max(need, _wp)
+        if need:
+            need = min(full, int(need + 28 * s))
+            step = max(80, int(160 * s))
+            need = max(int(120 * s), (need + step - 1) // step * step)
+        if need and need != self.w and getattr(self, 'drag', None) is None:
+            geo = self.win.geometry().split('+')
+            cx = int(geo[1]) if len(geo) > 2 else int(self.cfg['x'])
+            cy = int(geo[2]) if len(geo) > 2 else int(self.cfg['y'])
+            _bx = int(self.cfg['x'])
+            # 右对齐用「配置整条宽度」的右缘做锚点，别拿当前(已收紧)宽度递推，
+            # 否则每次收紧都把右缘往左挪一截，看着就是文字突然左移
+            nx = (_bx + full - need) if self.key == 'music' else (_bx + (full - need) // 2)
+            _vx, _vy, _vw, _vh = vrect()
+            nx = max(_vx, min(nx, _vx + _vw - need))
+            self.w = need
+            # 注意：不能把收紧后的 nx 写回 cfg['x']。
+            # cfg 里存的是「整条（full_w）」的左边界，配置面板按 full_w 重排；
+            # 一旦把收紧后的 x 存进去，下次进面板就用 full_w 放在这个偏右的位置，
+            # 面板→退出→面板 反复按，条会一次次往右漂。
+            self.win.geometry('%dx%d+%d+%d' % (self.w, self.h, nx, cy))
+            self.win.update_idletasks()
+
+        top = 0
+        y = top
+        for i, ((px, kind, text, _w, _ls, _nl, _chunks), g) in enumerate(zip(sizes, gaps)):
+            if i >= len(self.labels):
+                break
+            lb = self.labels[i]
+            # 行尾是全角标点时，那个标点占满一格、墨迹只占左半格，
+            # 墨迹重心会往左偏半个字宽——盒子整体往右挪半格把它补回来
+            _tx = (text or '').rstrip()
+            _pull = (int(px * 0.5)
+                     if _tx and _tx[-1] in '。，、！？；：' and any('\u4e00' <= ch <= '\u9fff' for ch in _tx)
+                     else 0)
+            lb.place(x=_pull, y=y, width=self.w - _pull, height=g)
+            sh = self.shadows[i] if i < len(getattr(self, 'shadows', [])) else None
+            if sh is not None:
+                off = max(1, int(px * 0.055))
+                sh.configure(text=text, justify='center',
+                             wraplength=(room if _w else 0),
+                             font=(fam, -px, 'bold' if kind == 'c' else 'normal'))
+                for _dx, _dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    sh.place(x=off + _pull + _dx, y=y + off + _dy,
+                             width=self.w - _pull, height=g)
+            y += g
+        if not self.config_mode:
+            geo = self.win.geometry().split('+')
+            _x = int(geo[1]) if len(geo) > 2 else int(self.cfg['x'])
+            _y = int(geo[2]) if len(geo) > 2 else int(self.cfg['y'])
+            self.push_overlay(sizes, gaps, _x, _y)
+            try:
+                self.win.withdraw()
+            except tk.TclError:
+                pass
+        else:
+            try:
+                self.win.lift()
+                self.win.update_idletasks()
+            except tk.TclError:
+                pass
+
+    # ---- 运行态：整屏分层窗口绘制
+    def push_overlay(self, sizes, gaps, x, y):
+        if OVERLAY is None:
+            return
+        if not in_game():
+            self._shown = False
+            return
+        # 折行要用到的可用宽度（和 apply() 里一致）
+        _s = self.s()
+        full = max(200, getattr(self, 'full_w', self.w))
+        _extra = 0 if self.key == 'music' else int(7.2 * self.px())
+        room = max(80, full - int(44 * _s) + _extra)
+        room = max(120, int(room * 1.07) + int(14 * _s))
+        room = min(room, vrect()[2] - 60)
+        items = []
+        ly = 0
+        for (px, kind, text, _wrap, _ls, _nl, _chunks0), g in zip(sizes, gaps):
+            if (text or '').strip():
+                # 行尾是全角标点时，那个标点占一格、墨迹只占左半格，
+                # 居中会把整行的视觉重心往左拉——往右补四分之一字宽
+                _tx = (text or '').rstrip()
+                _dx = int(px * 0.25) if (_tx and _tx[-1] in '。，、！？；：'
+                                         and any('\u4e00' <= ch <= '\u9fff' for ch in _tx)) else 0
+                _rgb = _hex_rgb(self.cfg.get('color') if kind == 'c' else None,
+                                KIND_FG.get(kind, '#cfd8e3'))
+                _align = 'e' if self.key == 'music' else 'center'
+                _chunks = _chunks0 or [text]
+                _lh = int(px * (1.24 if kind in ('t', 'c') else 1.30))
+                _oy = ly
+                for _ci, _ch in enumerate(_chunks):
+                    items.append({
+                        'text': _ch, 'px': px, 'lineH': _lh,
+                        'y': _oy + _ci * _lh,
+                        'dx': _dx if _ci == len(_chunks) - 1 else 0,
+                        'bold': kind == 'c', 'align': _align, 'rgb': _rgb,
+                    })
+            ly += g
+        # 底板按字宽收紧，右边/中心对齐不变
+        pad = 16
+        need = 0
+        for it in items:
+            need = max(need, OVERLAY.text_width(it['text'], it['px'], it['bold']))
+        need = int(need) + pad * 2
+        w = int(self.w)
+        _vx, _vy, sw, _vh = vrect()
+        if self.key == 'music':
+            # 右缘固定在配置整条的右边界（= cfg x + full），与窗口是否收紧无关
+            right = min(int(self.cfg.get('x', x)) + full, sw)
+            bx = right - need
+        else:
+            cx = int(self.cfg.get('x', x)) + full // 2
+            bx = cx - need // 2
+        bx = max(0, min(bx, max(0, sw - need)))
+        self._ov_item = {'rect': (bx, int(y), need, int(self.h)),
+                         'plate': (12, 18, 28, 0), 'lines': items}
+        OVERLAY.render_all(self.parent_items())
+
+    def parent_items(self):
+        return [b._ov_item for b in BARS.values()
+                if getattr(b, '_ov_item', None) and b.cfg.get('on', True)]
+
+    def _ov_hide(self):
+        self._shown = False
+        if getattr(self, '_ov_item', None):
+            self._ov_item = dict(self._ov_item, lines=[])
+        if OVERLAY is not None:
+            OVERLAY.render_all(self.parent_items())
+
+    def _ov_top(self):
+        if OVERLAY is not None:
+            ctypes.windll.user32.SetWindowPos(OVERLAY.hwnd, -1, 0, 0, 0, 0,
+                                              0x0001 | 0x0002 | 0x0010)
+
+    # ---- 内容
+    def set_lines(self, lines, hold=None, sticky=False):
+        if self.config_mode and not sticky:
+            return                      # 配置模式只显示示例，不让真实字幕改写
+        lines = list(lines)[:len(self.labels)]
+        while len(lines) < len(self.labels):
+            lines.append(('', 'e'))
+        if not any((t or '').strip() for t, _ in lines) and time.monotonic() < self.until:
+            return                      # 还有显示时间，忽略空帧，避免一句话中间闪一下
+        if lines == self.lines:
+            if sticky:
+                self.until = 0.0
+            elif hold:
+                self.until = max(self.until, hold)
+            elif any((t or '').strip() for t, _ in lines):
+                # 服务端仍在重复这一句 = 还没说完，续上显示时间，不要到点消失
+                self.until = max(self.until, time.monotonic() + 1.4)
+            return
+        self.lines = lines
+        log('set', self.key, '|'.join('%s%s' % ('>' if hl else ' ', (t or '')[:28])
+                                      for t, hl in lines))
+        self.apply()
+        _txt = max((t or '').strip() for t, _ in lines)
+        _need = conf['hold'] + min(8.0, len(_txt) * 0.16)
+        if sticky:
+            self.until = 0.0
+        else:
+            self.until = hold if hold else max(self.until, time.monotonic() + _need)
+        # 显示交给 tick()：只有游戏在前台才 deiconify。
+        # 这里原来无条件 deiconify，后台每来一句就会在桌面上闪 120ms。
+
+    def hide(self):
+        """立刻收掉（不走 until 到期那套），用于"信息本身失效"的场合。"""
+        self.until = 0.0
+        self._dying = 0.0
+        self.lines = [('', 'e')] * len(self.labels)
+        self.apply()
+        self.win.withdraw()
+        self._shown = False
+
+    def tick(self):
+        if self.config_mode:
+            self.win.deiconify()
+            self.win.attributes('-topmost', True)
+            return
+        if not conf['visible'] or not self.cfg.get('on', True):
+            self._ov_hide()
+            return
+        if not in_game():
+            self._ov_hide()
+            return
+        if not any((t or '').strip() for t, _ in self.lines):
+            if getattr(self, '_shown', False):
+                log('hide', self.key, 'no text', round(self.until - time.monotonic(), 1))
+            self._ov_hide()
+            return
+        if self.until and time.monotonic() >= self.until:
+            if not getattr(self, '_dying', 0.0):
+                self._dying = time.monotonic() + 0.35
+                self.until = self._dying
+                return
+            self._dying = 0.0
+            self.until = 0.0
+            self.lines = [('', False)] * len(self.labels)
+            self.apply()
+            self._ov_hide()
+            return
+        if not getattr(self, '_shown', False):
+            self.apply()
+            self._shown = True
+            self._lifted = time.monotonic()
+            log('show', self.key, (self.lines[0][0] or '')[:24] if self.lines else '')
+        elif time.monotonic() - getattr(self, '_lifted', 0.0) > 3.0:
+            self._lifted = time.monotonic()
+            self._ov_top()
+
+    def bind_drag(self):
+        for widget in [self.win, self.panel] + self.labels:
+            widget.bind('<ButtonPress-1>', self.on_press)
+            widget.bind('<B1-Motion>', self.on_move)
+            widget.bind('<ButtonRelease-1>', self.on_release)
+            widget.bind('<MouseWheel>', self.on_wheel)
+
+    def on_press(self, ev):
+        self.drag = (ev.x_root, ev.y_root, self.win.winfo_x(), self.win.winfo_y())
+
+    def on_move(self, ev):
+        if not self.drag:
+            return
+        dx = ev.x_root - self.drag[0]
+        dy = ev.y_root - self.drag[1]
+        self.win.geometry('+%d+%d' % (self.drag[2] + dx, self.drag[3] + dy))
+
+    def on_release(self, _ev):
+        if not self.drag:
+            return
+        self.drag = None
+        _s = self.s() * float(self.cfg['scale'])
+        self.cfg['x'] = max(0, int(self.win.winfo_x()))
+        self.cfg['y'] = max(0, int(self.win.winfo_y()))
+        # 存的宽度换成 cfg['w'] 的基准值，下次 layout 乘同样的系数就还原成这个框
+        if _s > 0:
+            self.cfg['w'] = int(round(max(200, int(self.win.winfo_width())) / _s))
+        self.cfg['placed'] = True
+        try:
+            bottom = self.win.winfo_y() + self.win.winfo_height()
+            _vx, _vy, _vw, sh = vrect()
+            self.cfg['anchor'] = 'bottom' if (_vy + sh) - bottom <= 64 else 'top'
+        except tk.TclError:
+            self.cfg['anchor'] = 'top'
+        save_conf(conf)
+        log('move', self.key, self.cfg['x'], self.cfg['y'], self.cfg.get('anchor'))
+
+    def on_wheel(self, ev):
+        step = 1.08 if ev.delta > 0 else 1 / 1.08
+        self.cfg['scale'] = round(min(3.0, max(0.5, float(self.cfg['scale']) * step)), 3)
+        self.layout(auto=False)
+        save_conf(conf)
+        log('zoom', self.key, self.cfg['scale'])
+
+    def enter_config(self):
+        if OVERLAY is not None:
+            OVERLAY.clear()
+            OVERLAY.hide()
+        self.config_mode = True
+        self.win.configure(bg=TRANSPARENT, highlightthickness=0)
+        self.panel.configure(bg='#161d2b')   # 和行底色一致，底下不再多出一条深色带
+        try:
+            self.win.attributes('-transparentcolor', '')
+        except tk.TclError:
+            pass
+        self.win.deiconify()
+        self.win.attributes('-topmost', True)
+        self._shown = True
+        self.layout()
+        self.bind_drag()
+        self.show_sample()
+
+    def show_sample(self):
+        base = list(SAMPLE.get(self.key) or [('示例', 'c')])
+        want = max(1, min(6, int(self.cfg['lines'])))
+        while len(base) < want:
+            base.append(('', False))
+        self.set_lines(base[:want], sticky=True)
+
+    def leave_config(self):
+        self.config_mode = False
+        self.panel.configure(bg=TRANSPARENT)
+        for lb in self.labels:
+            lb.configure(bg=TRANSPARENT)
+        for sh in getattr(self, 'shadows', []):
+            sh.configure(bg=TRANSPARENT)
+        self.win.configure(bg=TRANSPARENT, highlightthickness=0)
+        try:
+            self.win.attributes('-transparentcolor', TRANSPARENT)
+        except tk.TclError:
+            pass
+        for widget in [self.win, self.panel] + self.labels:
+            for seq in ('<ButtonPress-1>', '<B1-Motion>', '<ButtonRelease-1>', '<MouseWheel>'):
+                widget.unbind(seq)
+        self.drag = None
+        self.until = 0.0
+        self.lines = [('', False)] * len(self.labels)
+        self.apply()
+        self.win.withdraw()
+        self._shown = False            # 退出设置后交回 tick
+        if OVERLAY is not None and BARS:
+            OVERLAY.render_all([b._ov_item for b in BARS.values()
+                                if getattr(b, '_ov_item', None)])
+        self.layout(auto=False)
+        log('leave config', self.key, self.win.winfo_ismapped())
+
+
+# ---------------------------------------------------------------- 全屏配置遮罩
+
+class ConfigScreen:
+    """铺满屏幕的半透明遮罩，压住游戏，让三条字幕条浮在上面拖。"""
+
+    HINT = ('拖动字幕条摆位置 · 滚轮等比缩放 · Ctrl+Alt+↑↓ 整体字号 · '
+            'Esc 或 Ctrl+F1 完成')
+
+    def __init__(self, app):
+        self.app = app
+        self.win = tk.Toplevel(app.root)
+        self.win.overrideredirect(True)
+        self.win.configure(bg='#05070c')
+        sw, sh = app.root.winfo_screenwidth(), app.root.winfo_screenheight()
+        self.win.geometry('%dx%d+0+0' % (sw, sh))
+        self.win.update_idletasks()
+        self.win.deiconify()
+        try:
+            self.win.attributes('-topmost', True)
+            self.win.attributes('-alpha', 0.72)
+        except tk.TclError:
+            pass
+        tk.Label(self.win, text='FishSub · 编辑布局', bg='#101a2a', fg='#ffffff',
+                 font=(conf['font'], -28, 'bold'), padx=18, pady=8).place(x=50, y=40)
+        tk.Label(self.win, text=self.HINT, bg='#101a2a', fg='#9fb0c6',
+                 font=(conf['font'], -17), padx=14, pady=6).place(x=50, y=100)
+        tk.Label(self.win, text='歌词 / 电台 / 路人 / 电台名 四条各管各的，位置和大小存进 config.json',
+                 bg='#101a2a', fg='#7c8b9f',
+                 font=(conf['font'], -14), padx=14, pady=5).place(x=50, y=146)
+        self.win.bind('<Escape>', lambda _e: app.end_config())
+        app.root.bind_all('<Escape>', lambda _e: app.end_config())
+        try:
+            self.win.focus_force()
+        except tk.TclError:
+            pass
+
+    def close(self):
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+
+
+# ---------------------------------------------------------------- 设置面板
+class Settings:
+    def __init__(self, app):
+        self.app = app
+        self.win = None
+
+    def show(self):
+        if self.win is not None and self.win.winfo_exists():
+            self.win.lift()
+            self.win.focus_force()
+            return
+        app = self.app
+        self.win = win = tk.Toplevel(app.root)
+        win.title('FishSub 设置')
+        win.attributes('-topmost', True)
+        win.configure(bg='#1e1f22')
+        win.geometry('720x430+120+120')
+
+        def row(text, y):
+            tk.Label(win, text=text, bg='#1e1f22', fg='#d8dee9',
+                     font=(conf['font'], -17)).place(x=22, y=y)
+
+        devices = app.devices or [('auto', '自动（选有声音的那路）', 0, 0)]
+        self.dev_map = {(d[1] + '  ' + d[0]): d[0] for d in devices}
+        self.dev_map['自动（选有声音的那路）'] = 'auto'
+        self.dev_var = tk.StringVar(value=app.device_label)
+        row('音频设备', 18)
+        ttk.Combobox(win, textvariable=self.dev_var, values=list(self.dev_map),
+                     state='readonly', width=32).place(x=150, y=16)
+
+        row('停留（秒）', 62)
+        self.hold_var = tk.DoubleVar(value=float(conf['hold']))
+        tk.Scale(win, from_=0.8, to=8.0, resolution=0.2, orient='horizontal',
+                 variable=self.hold_var, bg='#1e1f22', fg='#d8dee9',
+                 highlightthickness=0, length=300, troughcolor='#2b2d31',
+                 font=(conf['font'], -14)).place(x=150, y=54)
+
+        row('基础字号', 118)
+        self.size_var = tk.IntVar(value=int(conf['size']))
+        tk.Scale(win, from_=14, to=72, orient='horizontal', variable=self.size_var,
+                 bg='#1e1f22', fg='#d8dee9', highlightthickness=0, length=300,
+                 troughcolor='#2b2d31', font=(conf['font'], -14)).place(x=150, y=110)
+
+        row('显示哪几条', 176)
+        self.on_vars = {}
+        for i, key in enumerate(BAR_KEYS):
+            var = tk.BooleanVar(value=bool(conf['bars'][key].get('on', True)))
+            self.on_vars[key] = var
+            tk.Checkbutton(win, text=BAR_TITLES[key], variable=var, bg='#1e1f22',
+                           fg='#d8dee9', selectcolor='#2b2d31', activebackground='#1e1f22',
+                           activeforeground='#ffffff', highlightthickness=0,
+                           font=(conf['font'], -15)).place(x=140 + i * 88, y=174)
+
+        row('每条大小', 222)
+        self.scale_vars = {}
+        for i, key in enumerate(BAR_KEYS):
+            var = tk.DoubleVar(value=float(conf['bars'][key]['scale']))
+            self.scale_vars[key] = var
+            tk.Spinbox(win, from_=0.5, to=3.0, increment=0.1, width=4,
+                       textvariable=var, font=(conf['font'], -14),
+                       bg='#2b2d31', fg='#d8dee9', relief='flat',
+                       buttonbackground='#2b2d31').place(x=140 + i * 92, y=220)
+            tk.Label(win, text=BAR_TITLES[key], bg='#1e1f22', fg='#7f8a99',
+                     font=(conf['font'], -12)).place(x=140 + i * 92, y=250)
+
+        def apply():
+            conf['device'] = self.dev_map.get(self.dev_var.get(), 'auto')
+            conf['hold'] = round(float(self.hold_var.get()), 1)
+            conf['size'] = int(self.size_var.get())
+            for key in BAR_KEYS:
+                conf['bars'][key]['on'] = bool(self.on_vars[key].get())
+                try:
+                    conf['bars'][key]['scale'] = round(float(self.scale_vars[key].get()), 3)
+                except (tk.TclError, ValueError):
+                    pass
+            save_conf(conf)
+            app.rebuild()
+
+        tk.Button(win, text='编辑布局（Ctrl+F1）', command=app.begin_config, bg='#4c8bf5',
+                  fg='white', relief='flat', font=(conf['font'], -16),
+                  width=14, activebackground='#3a6fd0').place(x=150, y=286)
+        tk.Button(win, text='保存并应用', command=apply, bg='#2b2d31', fg='#d8dee9',
+                  relief='flat', font=(conf['font'], -15), width=12).place(x=290, y=286)
+        tk.Button(win, text='关闭', command=win.destroy, bg='#2b2d31', fg='#d8dee9',
+                  relief='flat', font=(conf['font'], -15), width=7).place(x=414, y=286)
+        tk.Label(win, text='Ctrl+F3 显隐   Ctrl+F1 编辑布局   Ctrl+Alt+↑↓ 字号',
+                 bg='#1e1f22', fg='#7f8a99',
+                 font=(conf['font'], -13)).place(x=22, y=344)
+        tk.Label(win, text='编辑布局：拖条移动 · 滚轮等比缩放 · Esc 结束（自动保存）',
+                 bg='#1e1f22', fg='#6d7c90',
+                 font=(conf['font'], -13)).place(x=22, y=372)
+        win.protocol('WM_DELETE_WINDOW', win.destroy)
+
+
+# ---------------------------------------------------------------- 主程序
+class App:
+    def __init__(self):
+        try:
+            os.remove(STOP_FLAG)
+        except OSError:
+            pass
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.root.report_callback_exception = self._on_tk_error
+        self.root.title('FishSub')
+        self.root.configure(bg='#1e1f22')
+        self.engine = Engine()
+        global OVERLAY
+        try:
+            import _overlay
+            OVERLAY = _overlay.Overlay()
+            OVERLAY.allow = in_game            # 只有游戏在前台才许画
+        except Exception as e:
+            log('overlay init failed', repr(e))
+            OVERLAY = None
+        self.bars = {key: Bar(self.root, key) for key in BAR_KEYS}
+        BARS.clear()
+        BARS.update(self.bars)
+        self.settings = Settings(self)
+        self.config_screen = None
+        self.devices = probe_devices()
+        self.device_label = self.label_for(conf['device'])
+        self.started = time.monotonic()
+        self._police_say = ('', 0.0)
+        self._last_audio = time.monotonic()      # 最近一次收到任何音频事件
+        self._eng_state = ''                     # 引擎自报状态（SEARCHING / LOCKED …）
+        self._eng_restart_at = 0.0               # 上次自动重启 worker 的时间
+        self._police_keep = {}
+        self._hud_beat = 0.0
+        self.engine.start(self.auto_device())
+        for bar in self.bars.values():
+            bar.win.bind('<Button-3>', lambda _e: self.menu())
+        # 电台名不在启动时回填：上一局听的台跟现在无关，等真的认出台标/歌再显示
+        threading.Thread(target=self._hotkeys, daemon=True).start()
+        threading.Thread(target=self._watch_default_device, daemon=True).start()
+        self.root.after(120, self.tick)
+        self.root.after(1500, self.toast)
+
+    def _on_tk_error(self, exc, val, tb):
+        import traceback
+        log('tk error', repr(exc), repr(val),
+            ' | '.join(traceback.format_tb(tb)[-4:]))
+
+    def auto_device(self):
+        dev = conf['device']
+        if str(dev).startswith('loopback:'):
+            return dev
+        # list_devices() 已把默认播放设备的回环排到第一位
+        return self.devices[0][0] if self.devices else 'loopback:0'
+
+    def label_for(self, device):
+        for dev, name, _rate, _ch in self.devices:
+            if dev == device:
+                return name + '  ' + dev
+        return '自动（选有声音的那一路）'
+
+    def rebuild(self):
+        self.device_label = self.label_for(conf['device'])
+        for bar in self.bars.values():
+            bar.layout(auto=False)
+        self.engine.start(self.auto_device())
+
+    def redetect(self):
+        self.devices = probe_devices()
+        log('redetect', len(self.devices))
+        self.toast('已重新探测 %d 个回环设备' % len(self.devices))
+
+    def toast(self, text=None):
+        text = text or ('FishSub 已就位 · 设备 %s' % (self.engine.device or '探测中'))
+        log('toast', text)
+        self.bars['radio'].set_lines([('', False), (text, True)],
+                                     time.monotonic() + 2.5)
+
+    def menu(self):
+        m = tk.Menu(self.root, tearoff=0)
+        m.add_command(label='编辑布局…（Ctrl+F1）', command=self.begin_config)
+        m.add_command(label='启动器…', command=open_launcher)
+        m.add_command(label='字幕设置…（音频设备等）', command=self.settings.show)
+        m.add_command(label='重新探测设备', command=self.redetect)
+        m.add_command(label='显隐（Ctrl+F3）', command=self.toggle)
+        m.add_separator()
+        m.add_command(label='退出', command=self.quit)
+        m.tk_popup(self.root.winfo_pointerx(), self.root.winfo_pointery())
+
+    def toggle(self):
+        conf['visible'] = not bool(conf['visible'])
+        save_conf(conf, ['visible'])
+        on = bool(conf['visible'])
+        log('toggle visible', on)
+        now = time.monotonic()
+        if on:
+            # 重新显示时把还留着的字续上几秒，别让"打开也没反应"
+            for bar in self.bars.values():
+                if bar.lines and any((t or '').strip() for t, _ in bar.lines):
+                    bar.until = max(bar.until or 0.0, now + 3.0)
+        if getattr(self, '_police_status', None) and self.police_wanted():
+            if on:
+                self._hud_beat = now
+                self.fresh_police_hud()
+        for bar in self.bars.values():
+            bar.tick()
+
+    # ---- 全屏配置
+    def begin_config(self):
+        if self.config_screen is not None:
+            self.end_config()
+            return
+        log('config begin')
+        self.root.withdraw()
+        self.config_screen = ConfigScreen(self)
+        for bar in self.bars.values():
+            try:
+                bar.enter_config()
+                bar.win.lift()
+                log('config bar', bar.key,
+                    'mapped=%s' % bool(bar.win.winfo_ismapped()),
+                    bar.win.geometry())
+            except Exception:
+                import traceback
+                log('config bar failed', bar.key,
+                    ' | '.join(traceback.format_exc().splitlines()[-4:]))
+
+    def end_config(self):
+        if self.config_screen is None:
+            return
+        log('config end')
+        self.config_screen.close()
+        self.config_screen = None
+        try:
+            self.root.unbind_all('<Escape>')
+        except tk.TclError:
+            pass
+        for bar in self.bars.values():
+            bar.leave_config()
+        save_conf(conf)
+
+    def quit(self):
+        try:
+            conf['visible'] = True
+            save_conf(conf)
+        finally:
+            self.engine.stop()
+            self.root.quit()
+
+    # 热键
+    def restart_self(self, why=''):
+        """换声道用：开一个新的自己再退掉 —— 进程内重开回环流会崩，换进程最稳。"""
+        log('restart self', why)
+        env = dict(os.environ)
+        env['FISHSUB_TAKEOVER'] = '1'
+        try:
+            subprocess.Popen([sys.executable, os.path.abspath(__file__)], cwd=HERE,
+                             env=env, creationflags=0x08000000)
+        except OSError as exc:
+            log('restart failed', repr(exc))
+            return
+        try:
+            self.engine.stop()
+        except Exception:                               # noqa: BLE001
+            pass
+        os._exit(0)
+
+    def _watch_default_device(self):
+        """系统默认播放设备一换（插耳机、切 HDMI），自动重启自己跟上。
+
+        只在 conf['device'] 是 auto 时动手：手动钉了某一路就说明用户不跟随。
+        """
+        last = ''
+        try:
+            last = default_render_id()
+            log('default render', (last or 'n/a')[-24:])
+        except Exception:                               # noqa: BLE001
+            pass
+        while True:
+            time.sleep(2.0)
+            cur = default_render_id()
+            if not cur or cur == last:
+                continue
+            if not last:
+                last = cur
+                continue
+            log('default device changed', last[-24:], '->', cur[-24:])
+            last = cur
+            if str(conf.get('device') or 'auto').strip() in ('', 'auto'):
+                self.restart_self('default device changed')
+
+    def _hotkeys(self):
+        user32 = ctypes.windll.user32
+        for name, vk in VK.items():
+            user32.RegisterHotKey(None, hash(name) & 0x7FFF,
+                                  VK_MODS.get(name, MOD_CONTROL) | MOD_NOREPEAT, vk)
+        log('hotkeys', sorted(VK))
+        msg = ctypes.wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
+            if msg.message == WM_HOTKEY:
+                for name, vk in VK.items():
+                    if (hash(name) & 0x7FFF) == msg.wParam:
+                        self.root.after(0, self.on_hotkey, name)
+                        break
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+    def on_hotkey(self, name):
+        if name == 'f3':
+            self.toggle()
+        elif name == 'f1':
+            self.begin_config()
+        elif name in ('up', 'down'):
+            conf['size'] = max(14, min(72, int(conf['size']) + (2 if name == 'up' else -2)))
+            save_conf(conf, ['size'])
+            for bar in self.bars.values():
+                bar.layout(auto=False)
+        elif name in ('left', 'right') and self.config_screen is None:
+            self.toast('改位置请按 Ctrl+F1 进编辑布局')
+
+    # 事件
+    def music_lines(self, music):
+        if not isinstance(music, dict):
+            return None
+        aid = music.get('audio_id') or ''
+        if getattr(self, 'cue_audio', None) != aid:
+            self.cue_audio = aid
+            self.cue_cache = {}
+        cache = self.cue_cache
+        cues = music.get('cues') or []
+        for cue in cues:
+            idx = cue.get('index')
+            zh = (cue.get('translation') or '').strip()
+            src = (cue.get('original') or '').strip()
+            if idx is not None and (zh or src):
+                cache[idx] = (zh, src)
+
+        def get(i):
+            return cache.get(i) or ('', '')
+
+        current = music.get('current_index')
+        title = (music.get('title') or '').strip()
+        # 只显示歌名：电台库给的 title 里常自带「歌名 · 歌手」，砍掉后半截
+        if ' · ' in title:
+            title = title.split(' · ')[0].strip()
+        head = title
+        if len(head) > 60:
+            head = head[:60]
+        if current is not None and current >= 0:
+            zh, src = get(current)
+            prev_zh, prev_src = get(current - 1)
+            nxt_zh, nxt_src = get(current + 1)
+            return [(head, 't'),
+                    (prev_zh or prev_src, 'e'),
+                    (zh or src, 'c'),
+                    (src if zh else '', 'e'),
+                    (nxt_zh or nxt_src, 'e')]
+        return [(head, 't')] + [('', 'e')] * 4
+
+    def caption_lines(self, ev):
+        state = (ev.get('state') or '').upper()
+        if state and state != 'LOCKED':
+            return None
+        text = (ev.get('translated_text') or ev.get('translation')
+                or ev.get('source_text') or ev.get('source') or '').strip()
+        if not text:
+            return None
+        src = (ev.get('source') or ev.get('source_text') or '').strip()
+        en = src if (src and src != text) else ''
+        chans = [c for c in (ev.get('channels') or []) if isinstance(c, dict)]
+        chan = (chans[0].get('channel') if chans else '') or (ev.get('source_kind') or '')
+        lbl = {'radio': '电台', 'npc': '路人', 'music': '歌词', 'police': '警情'}.get(chan, '')
+        title = ''
+        if chans:
+            title = (chans[0].get('title') or '').strip()
+        if title and len(title) > 30:
+            title = ''
+        head = lbl + (' · ' + title if title else '')
+        return [(head, 't'), (text, 'c'), (en, 'e')]
+
+    def caption_lines_of(self, item, ev):
+        """单个通道自己的那条字幕（多通道同时说时不要互相串味）。"""
+        state = (ev.get('state') or '').upper()
+        if state and state != 'LOCKED':
+            return None
+        text = (item.get('translated_text') or item.get('translation')
+                or item.get('source_text') or item.get('source') or '').strip()
+        if not text:
+            return None
+        src = (item.get('source_text') or item.get('source') or '').strip()
+        en = src if (src and src != text) else ''
+        chan = (item.get('channel') or '').lower()
+        lbl = {'radio': '电台', 'npc': '路人', 'music': '歌词'}.get(chan, '')
+        title = (item.get('title') or '').strip()
+        if title and len(title) > 30:
+            title = ''
+        head = lbl + (' · ' + title if title else '')
+        return [(head, 't'), (text, 'c'), (en, 'e')]
+
+    def route_caption(self, ev):
+        """按通道分流：电台的进电台条、路人的进路人条，歌词交给音乐条。"""
+        chans = [c for c in (ev.get('channels') or []) if isinstance(c, dict)]
+        if not chans:
+            lines = self.caption_lines(ev)
+            if lines:
+                bar = self.caption_bar(ev)
+                if bar is not None:
+                    bar.set_lines(lines, time.monotonic() + conf['hold'])
+            return
+        for item in chans:
+            key = (item.get('channel') or '').lower()
+            if key.startswith('police'):
+                key = 'police'          # 引擎的通道名是 police_unified
+            if key == 'music':
+                # 记住此刻在放哪一首，供"台标认出 = 这首歌属于这个台"的学习用
+                self._music_aid = (item.get('audio_id') or '').strip()
+                self._music_ts = time.monotonic()
+            if key in ('radio', 'music'):
+                # 电台念白、电台里放歌，两条路都要能定出是哪个台
+                self.update_station(item)
+            if key == 'music':
+                # 音乐条用歌词时间轴的四行样式（上一句/当前/原文/下一句），
+                # 不吃单句 caption，否则插播时会顶掉歌词。
+                continue
+            if key == 'police':
+                # 警情只留一块面板：播报原句挂在面板最后一行
+                say = self.caption_lines_of(item, ev) or []
+                text = police_zh((item.get('audio_id') or '').strip())
+                if not text:
+                    for t, _ in say:
+                        t = (t or '').strip()
+                        if t and not t.startswith('警情') and any('\u4e00' <= ch <= '\u9fff' for ch in t):
+                            text = t
+                            break
+                if text:
+                    self._police_say = (text, time.monotonic())
+                self.fresh_police_hud()
+                continue
+            bar = self.bars.get(key)
+            if bar is None:
+                continue
+            lines = self.caption_lines_of(item, ev)
+            if lines:
+                bar.set_lines(lines, time.monotonic() + conf['hold'])
+
+    def police_head(self):
+        """警情条第一行：状态 + 在追的单位数，数据来自引擎的 police 事件。"""
+        st = getattr(self, '_police_status', None) or {}
+        style = ((st.get('wantedStyle') or {}).get('state') or '')
+        phase = ((st.get('wantedPhase') or {}).get('state') or '')
+        tag = POLICE_TAGS.get(style) or POLICE_TAGS.get(phase) or ''
+        units = len(st.get('deployments') or [])
+        head = '警情'
+        if tag:
+            head += ' · ' + tag
+        if units:
+            head += ' · %d 个单位' % units
+        return head
+
+    def _police_reset(self, st, why='', keep_facts=False):
+        """换新案子：状态、缓存、世代一起归零，只保留本次事件带来的字段。
+
+        keep_facts=True 时保留外观/衣着/载具：引擎会把同一个嫌疑人拆成多条
+        播报（先报「白人男性 · 30多岁 · 健壮」，后报「上装 蓝色 · 下装 …」），
+        中途 subject 字符串变一下就当新案子清空，前半段就丢了。"""
+        _keep = getattr(self, '_police_keep', None) or {}
+        self._police_status = {}
+        self._police_subj = ''
+        self._police_place = ''
+        self._police_keep = ({k: v for k, v in _keep.items()
+                              if k in ('appearance', 'appearances', 'clothing',
+                                       'mobility', 'threat')}
+                             if keep_facts else {})
+        self._police_report = ''
+        try:
+            self._police_clear_stage()
+        except Exception:
+            pass
+        self._police_gen = int(getattr(self, '_police_gen', 0)) + 1
+        try:
+            self._case_stamp = float(((st or {}).get('lastReport') or {}).get('updatedAt') or 0)
+        except Exception:
+            self._case_stamp = 0.0
+        self._police_units_at = time.monotonic()
+        log('police reset', why)
+
+    def _police_clear_stage(self):
+        """新案子开始时清掉上一场残留的单位阶段/搜索状态。"""
+        for k in ('units', 'unitStates', 'phases', 'stage', 'search'):
+            try:
+                st = self._police_status
+                if isinstance(st, dict):
+                    st.pop(k, None)
+            except Exception:
+                pass
+
+    def police_keep(self, st):
+        """外观/衣着/载具这类事实留着，别被后面一条普通对话刷没了。"""
+        keep = getattr(self, '_police_keep', None)
+        if keep is None:
+            keep = self._police_keep = {}
+        now = time.monotonic()
+        # 外观是"碎片式"播报：一次说年龄性别，一次说身高衣着。
+        # 后到的碎片不能把前面的顶掉，按条目合并保留
+        _ap = st.get('appearance')
+        if isinstance(_ap, dict) and (_ap.get('description') or '').strip():
+            _prev = (keep.get('appearance') or (None, 0))[0] or {}
+            _segs = []
+            for _src in ((_prev.get('description') or ''), (_ap.get('description') or '')):
+                for _seg in _src.split(' · '):
+                    _seg = _seg.strip()
+                    if _seg and _seg not in _segs:
+                        _segs.append(_seg)
+            _merged = dict(_ap)
+            _merged['description'] = ' · '.join(_segs)
+            st = dict(st)
+            st['appearance'] = _merged
+        for k in ('appearance', 'appearances', 'clothing', 'mobility', 'location',
+                  'suspects', 'threat'):
+            if st.get(k):
+                keep[k] = (st[k], now)
+        merged = dict(st)
+        for k, (val, ts) in list(keep.items()):
+            if now - ts > 90.0:
+                keep.pop(k, None)
+                continue
+            merged.setdefault(k, val)
+            if not merged.get(k):
+                merged[k] = val
+        for k in [k for k, (v, ts) in keep.items() if now - ts > 90.0]:
+            keep.pop(k, None)
+        return merged
+
+    def police_panel(self):
+        """顶部警情面板四行：状态头 / 外观载具 / 单位阶段 / 位置与搜索。"""
+        # 30 秒没有新情报 = 这场案子结束，状态清掉，等着下一场从零开始
+        _st = getattr(self, '_police_status', None) or {}
+        _age = time.monotonic() - (getattr(self, '_police_stamp', 0.0) or 0.0)
+        if _st and getattr(self, '_police_stamp', 0.0) and _age > 30.0 and time.monotonic() - getattr(self, '_police_reset_at', 0.0) > 30.0:
+            log('police reset idle %.0fs' % _age)
+            self._police_reset_at = time.monotonic()
+            self._police_reset(_st, 'idle')
+        st = self.police_keep(getattr(self, '_police_status', None) or {})
+
+        def clip(text, n=64):
+            text = text or ''
+            return text if len(text) <= n else text[:n - 1] + '…'
+
+        lines = [(self.police_head(), 't')]
+        items = []
+        people = st.get('appearances')
+        if not isinstance(people, list) or not people:
+            one = st.get('appearance')
+            people = [one] if isinstance(one, dict) else (one if isinstance(one, list) else [])
+        for person in people[:2]:
+            if not isinstance(person, dict):
+                continue
+            d = (person.get('description') or person.get('label') or '').strip()
+            if d:
+                items.append(d)
+        for person in (st.get('clothing') or [])[:2]:
+            if not isinstance(person, dict):
+                continue
+            for name, part in (person.get('parts') or {}).items():
+                d = (part.get('description') or '').strip() if isinstance(part, dict) else str(part)
+                if d:
+                    items.append('%s %s' % (POLICE_PART_ZH.get(name, name), d))
+        mob = st.get('mobility') or {}
+        veh = (mob.get('description') or '').strip()
+        if not veh:
+            veh = ' '.join(x for x in (mob.get('colorKey'), mob.get('vehicleClass'), mob.get('model')) if x)
+        if not veh and mob.get('mode') == 'foot':
+            veh = '徒步'
+        if veh:
+            items.append('载具 ' + veh)
+        # 外观/身材/着装跟单位、位置同一档小字；只有下面那句"播报"是大字
+        lines.append((clip(' · '.join(items)), 'e'))
+        units = []
+        case_ts = float(getattr(self, '_case_stamp', 0) or 0)
+        for dep in (st.get('deployments') or [])[:12]:
+            if not isinstance(dep, dict):
+                continue
+            # 引擎的 updatedAt 只增不减：比本场开始时间还旧的部署，是上一场残留
+            if case_ts and float(dep.get('updatedAt') or 0) < case_ts:
+                continue
+            u = dep.get('label') or POLICE_UNIT_ZH.get(dep.get('unit', ''), dep.get('unit', ''))
+            raw = str(dep.get('stage', '') or '')
+            stage = POLICE_STAGE_ZH.get(raw) or POLICE_STAGE_ZH.get(raw.replace('_', '')) or ''
+            units.append(('%s %s' % (u, stage)).strip() if stage else str(u).strip())
+        lines.append((clip('单位 ' + ' · '.join(units) if units else ''), 'e'))
+        tail = []
+        place = ((st.get('location') or {}).get('place') or '').strip()
+        if place:
+            tail.append('最后位置 ' + place)
+        search = ((st.get('search') or {}).get('state') or '')
+        if search:
+            tail.append(POLICE_SEARCH_ZH.get(search, search))
+        threat = ((st.get('threat') or {}).get('label') or '')
+        if threat:
+            tail.append('威胁 ' + str(threat))
+        lines.append((clip(' · '.join(tail)), 'e'))
+        say, say_ts = getattr(self, '_police_say', ('', 0.0))
+        if say and time.monotonic() - say_ts <= 12.0:
+            lines.append((clip(say, 140), 'c'))
+        return [x for x in lines if (x[0] or '').strip()] or [(self.police_head(), 't')]
+
+    def police_wanted(self, st=None):
+        """还在通缉/追捕/追踪目视丢失阶段就返回 True，面板要一直挂着。"""
+        st = self._police_status if st is None else st
+        st = st or {}
+        state = ((st.get('wantedStyle') or {}).get('state')
+                 or (st.get('wantedPhase') or {}).get('state') or '')
+        return state in ('heat', 'heat_known', 'heat_unknown', 'pursuit', 'visual_lost')
+
+    def fresh_police_hud(self, force=False):
+        """合并后的唯一警情面板：有状态就刷新；通缉期间每秒续命一次。"""
+        hud = self.bars.get('policehud')
+        if hud is None:
+            return
+        if not getattr(self, '_police_status', None):
+            hud.hide()
+            return
+        # 只按「状态本身」决定显不显示：通缉/追捕态一直挂着，
+        # 没字的时候（警察不说话）就正常到期收起，不清状态——
+        # 否则下一句警情会被当成新案子，旧信息就丢了
+        lines = self.police_panel()
+        now = time.monotonic()
+        keep = 6.0 if self.police_wanted() else 12.0
+        try:
+            same = [list(x) for x in hud.lines] == [list(x) for x in lines]
+        except Exception:
+            same = False
+        if not same:
+            hud.set_lines(lines, now + keep)
+            self._police_ui_ts = now          # 内容变了才算"有新情报"
+            self._police_stamp = now          # 也是「最后一次情报」的时钟，供 30 秒重置用
+        else:
+            # 内容没变：只续显示，不续"情报时间"。
+            # 照上游 Veyra 的做法——整卡 30 秒没有新情报就退场，
+            # 退场只收起显示，不动后端状态。
+            if now - float(getattr(self, '_police_ui_ts', now)) > 30.0:
+                hud.hide()
+                return
+            hud.until = now + keep
+
+    def update_station(self, item):
+        """电台名单独一条。念白/台标走电台库 audio_id，是第一手证据；
+        放歌时用歌的 title_key 反查电台——匹配不上就直接写"歌曲未匹配电台"，不猜。
+        识别库会把附近所有电台素材都认出来，所以任何改名都要"连续两次一致"才提交，
+        否则台名会被广告、别人的台标带着乱窜。"""
+        aid = (item.get('audio_id') or '').strip()
+        chan = (item.get('channel') or '').lower()
+        bar = self.bars.get('station')
+        if bar is None:
+            return
+        now = time.monotonic()
+        cur = (bar.lines[0][0] if bar.lines else '').strip()
+        name = station_map().get(aid, '')
+        how = 'radio' if name else ''
+        if how and _RADIO_KIND.get(aid) == 'advert':
+            # 广告是各台共享的素材，挂哪个台名都会窜——直接写"广告"
+            name, how = ADVERT_TEXT, 'advert'
+        if not name and chan == 'music':
+            mkey = music_key_map().get(aid, '')
+            name = song_station_map().get(mkey, '') if mkey else ''
+            how = 'song' if name else ''
+            if not name:
+                if aid not in _STATION_MISSED and len(_STATION_MISSED) < 800:
+                    _STATION_MISSED.add(aid)
+                    log('station miss', aid, chan)
+                name, how = STATION_UNKNOWN, 'unknown'
+        if not name:
+            if chan == 'radio' and cur:
+                # 电台在说话，说明还在这个台上：认不出具体是哪条素材时也别让台名到期
+                bar.set_lines(bar.lines, now + STATION_HOLD)
+            return
+        if how != 'advert':
+            name = station_zh(name)
+        if name == cur:                      # 同名只续期
+            bar.set_lines(bar.lines, now + STATION_HOLD)
+            return
+        n = getattr(self, '_st_n', 0) + 1 if name == getattr(self, '_st_key', '') else 1
+        self._st_key, self._st_n = name, n
+        if n < 2:                            # 一次不算，等下一次同样结果
+            log('station pend', name, how, aid[:26])
+            return
+        self._st_n = 2                          # 已确认：同名再来直接续期，不再重新投票
+        self._station_aid = aid
+        self._station_src = how
+        log('station', name, how, aid[:26], 'prev=' + (cur or '-'))
+        conf['last_station'] = name
+        save_conf(conf, ['last_station'])
+        bar.set_lines([(name, 'e' if how == 'advert' else 'c')], now + STATION_HOLD)
+
+    def caption_bar(self, ev):
+        only_music = False
+        for item in (ev.get('channels') or []):
+            if isinstance(item, dict):
+                key = (item.get('channel') or '').lower()
+                if key == 'music':
+                    only_music = True
+                    continue
+                if key in self.bars:
+                    return self.bars[key]
+        if only_music:
+            return None
+        kind = (ev.get('source_kind') or '').lower()
+        if any(word in kind for word in ('npc', 'ped', 'street', 'conversation')):
+            return self.bars['npc']
+        return self.bars['radio']
+
+    def _tick(self):
+        if os.path.exists(STOP_FLAG):
+            try:
+                os.remove(STOP_FLAG)
+            except OSError:
+                pass
+            log('exit', 'stop.flag')
+            try:
+                self.engine.stop()
+            except Exception:
+                pass
+            self.root.quit()
+            self.root.destroy()
+            return
+        try:
+            while True:
+                ev = self.engine.events.get_nowait()
+                kind = ev.get('event') or 'caption'
+                self._last_audio = time.monotonic()
+                if kind == 'caption':
+                    self._eng_state = str(ev.get('state') or '')
+                if kind == 'music':
+                    music = ev.get('music') or {}
+                    if music.get('audio_id'):
+                        self.update_station({'channel': 'music',
+                                             'audio_id': music['audio_id']})
+                if kind == 'music' and conf.get('music', True):
+                    music = ev.get('music') or {}
+                    if music.get('audio_id'):
+                        # 歌名一出来就有 audio_id，电台名不必等到有人声
+                        self.update_station({'channel': 'music',
+                                             'audio_id': music['audio_id']})
+                    _sig = ((music.get('title') or '')[:40],
+                            music.get('current_index'),
+                            len(music.get('cues') or []))
+                    if _sig != getattr(self, '_music_sig', None):
+                        self._music_sig = _sig
+                        log('music', _sig[0], 'cur', _sig[1], 'cues', _sig[2])
+                    self.music_until = time.monotonic() + 8.0
+                    lines = self.music_lines(music)
+                    if lines:
+                        # 只看歌词行：标题行永远有字，拿它判断会放过"整段空歌词"帧，
+                        # 表现为歌词一下清空一下回来（闪）
+                        blank = not any((t or '').strip()
+                                        for t, k in lines if k != 't')
+                        if blank:
+                            if time.monotonic() - getattr(self, 'last_lyric_at', 0) < 1.2:
+                                continue
+                        else:
+                            self.last_lyric_at = time.monotonic()
+                        self.bars['music'].set_lines(lines, time.monotonic() + 6.0)
+                elif kind == 'police':
+                    st = ev.get('status')
+                    # 上游 Veyra 的 30 秒规则：30 秒没有新情报 → 整卡重置（状态清空）；
+                    # 有新情报（含警员台词）就一直滚，不重置。
+                    _subj = ((st or {}).get('appearance') or {}).get('subjectId')
+                    _place = ((st or {}).get('location') or {}).get('place')
+                    if _subj:
+                        self._police_subj = _subj
+                    if _place:
+                        self._police_place = _place
+                    _prev = getattr(self, '_police_status', None) or {}
+                    _merged = dict(_prev) if isinstance(_prev, dict) else {}
+                    if isinstance(st, dict):
+                        for _k, _v in st.items():
+                            if _v not in (None, '', [], {}):
+                                _merged[_k] = _v
+                    _ct = float(getattr(self, '_case_stamp', 0) or 0)
+                    if _ct:
+                        # 引擎的状态是累积的（只有 clear 才清），上一场的字段会一直跟着。
+                        # 每个字段都带 updatedAt：比本场开始还旧的就是残留，扔掉。
+                        for _fk in list(_merged.keys()):
+                            _fv = _merged.get(_fk)
+                            if isinstance(_fv, dict) and 'updatedAt' in _fv:
+                                try:
+                                    if float(_fv.get('updatedAt') or 0) < _ct:
+                                        _merged.pop(_fk, None)
+                                except Exception:
+                                    pass
+                    self._police_status = _merged or None
+                    self._police_stamp = time.monotonic()
+                    # 死了 / 被逮捕 / 追捕解除：引擎没给"清空"事件时自己清，
+                    # 否则面板会一直挂着上一场追捕的信息继续播报
+                    _txt = ''
+                    try:
+                        _lr = (st or {}).get('lastReport') or {}
+                        _txt = ' '.join(str(_lr.get(k) or '') for k in
+                                        ('utterance_zh', 'utterance_en', 'translation'))
+                    except Exception:
+                        pass
+                    _END_ZH = ('死亡', '已击毙', '被逮捕', '已逮捕', '拘捕', '解除',
+                               '撤离', '追捕结束', '搜索结束', '失去目标', '已落网',
+                               '嫌疑人已被控制', '解除警戒', '各单位可撤离')
+                    # 英文也要认：GTA 的收尾播报基本是这几句
+                    _END_EN = ('suspect down', 'suspect is down', 'suspect in custody',
+                               'in custody', 'suspect apprehended', 'taken into custody',
+                               'busted', 'lost sight', 'lost the suspect', 'called off',
+                               'cancel the search', 'search cancelled', 'search canceled',
+                               'all clear', 'you can clear', 'units can clear',
+                               'code 4', 'resuming patrol', 'no longer in the area',
+                               'suspect fled the area', 'we are clear')
+                    _low = _txt.lower()
+                    if any(w in _txt for w in _END_ZH) or any(w in _low for w in _END_EN):
+                        self._police_status = None
+                        self._police_stamp = 0.0
+                    try:
+                        st2 = self._police_status or {}
+                        lr = st2.get('lastReport') or {}
+                        def _v(d, key):
+                            v = (d or {}).get(key)
+                            return (v or {}).get('state') if isinstance(v, dict) else v
+                        brief = {
+                            'phase': _v(st2.get('wantedPhase'), 'state'),
+                            'style': _v(st2.get('wantedStyle'), 'state'),
+                            'place': (st2.get('location') or {}).get('place'),
+                            'subj': (st2.get('appearance') or {}).get('subjectId'),
+                            'units': len(st2.get('units') or st2.get('unitStates') or []),
+                            'depl': len(st2.get('deployments') or []),
+                        }
+                        log('police st', json.dumps(brief, ensure_ascii=False)[:260],
+                            'cand', len(lr.get('candidate_asset_ids') or []),
+                            'rule', (lr.get('rule_names') or [''])[0][:36],
+                            'say', (lr.get('utterance_en') or '')[:60])
+                    except Exception:
+                        pass
+                    self.fresh_police_hud(force=True)
+                    if not self._police_status:
+                        hud = self.bars.get('policehud')
+                        if hud is not None:
+                            hud.hide()
+                elif kind == 'caption':
+                    if time.monotonic() - getattr(self, 'last_diag', 0) > 20:
+                        self.last_diag = time.monotonic()
+                        log('diag state=%s conf=%s music=%s channels=%s'
+                            % (ev.get('state'), ev.get('confidence'),
+                               bool(ev.get('music')),
+                               [c.get('channel') for c in (ev.get('channels') or [])
+                                if isinstance(c, dict)]))
+                    lines = None
+                    music = ev.get('music')
+                    if music and conf.get('music', True):
+                        lines = self.music_lines(music)
+                        if lines and any((t or '').strip()
+                                         for t, k in lines if k != 't'):
+                            self.bars['music'].set_lines(
+                                lines, time.monotonic() + 6.0)
+                            self.music_until = time.monotonic() + 8.0
+                    if conf.get('caption', True):
+                        self.route_caption(ev)
+                elif kind == 'error':
+                    log('engine error', str(ev)[:160])
+                elif kind == 'ready':
+                    log('engine ready', str(ev)[:140])
+                else:
+                    self.seen = getattr(self, 'seen', {})
+                    if kind in ('credit', 'loopback'):
+                        self.seen[kind] = self.seen.get(kind, 0) + 1
+                        if self.seen[kind] in (1, 50, 300):
+                            log('event', kind, self.seen[kind], str(ev)[:120])
+                    elif self.seen.get(kind) != 'logged':
+                        self.seen[kind] = 'logged'
+                        log('event', kind, str(ev)[:200])
+        except queue.Empty:
+            pass
+        if not self.engine.alive and time.monotonic() - self.started > 3:
+            if time.monotonic() - getattr(self, 'last_restart', 0) > 15:
+                self.last_restart = time.monotonic()
+                log('restart engine')
+                self.engine.start(self.auto_device())
+        for bar in self.bars.values():
+            bar.tick()
+
+    def reload_conf_if_changed(self):
+        """启动器改了 config.json 就热重载：位置/字号/开关立刻生效，不用重启。"""
+        global conf
+        try:
+            m = os.path.getmtime(CONF_PATH)
+        except OSError:
+            return
+        if getattr(self, '_conf_mtime', None) is None:
+            self._conf_mtime = m
+            return
+        if abs(m - self._conf_mtime) < 0.001:
+            return
+        self._conf_mtime = m
+        if abs(m - _CONF_WRITTEN[0]) < 0.02:
+            # 是咱们自己刚写的（电台名、显隐这类），别为了它重排所有条：
+            # 重排会清掉正在显示的字，屏幕上就是一下黑一下亮。
+            # 但启动器可能就在同一毫秒附近也写了颜色，这种要放行。
+            try:
+                with open(CONF_PATH, encoding='utf-8') as fh:
+                    disk = json.load(fh)
+                dbars = disk.get('bars') or {}
+                for bk, bv in (conf.get('bars') or {}).items():
+                    dv = dbars.get(bk) or {}
+                    if (dv.get('color') or '') != (bv.get('color') or ''):
+                        return_reload = True
+                        break
+                else:
+                    return
+            except (OSError, ValueError):
+                return
+        conf = load_conf()
+        log('conf reload')
+        for key, bar in self.bars.items():
+            keep = list(bar.lines)
+            bar.cfg = conf['bars'].get(key, bar.cfg)
+            bar.layout(auto=False)
+            if any((t or '').strip() for t, _ in keep):
+                bar.lines = keep[:len(bar.labels)]
+                bar.apply()
+
+    def _watch_engine(self):
+        """抓不到声音时自己重开 worker。
+
+        判据：游戏在前台、引擎停在 SEARCHING/空状态、超过 STALL 秒没有任何音频事件。
+        只在真的没声音时动手，DJ 说话的间隙不会误触发；每 COOL 秒最多重开一次。
+        """
+        now = time.monotonic()
+        if not in_game():
+            self._last_audio = now          # 不在游戏里就不算卡住
+            return
+        st = (self._eng_state or '').upper()
+        if st and st not in ('SEARCHING', ''):
+            return
+        level = float(getattr(self.engine, 'level', 0.0) or 0.0)
+        if level >= 0.01:
+            # 有声音却没识别：1.5 秒就重开，5 秒防抖
+            STALL, COOL = 1.5, 5.0
+        else:
+            # 一点声音都没有（过场/暂停/设备被切走）：4 秒重开，8 秒防抖
+            STALL, COOL = 4.0, 8.0
+        if now - self._last_audio < STALL:
+            return
+        if now - self._eng_restart_at < COOL:
+            return
+        self._eng_restart_at = now
+        self._last_audio = now
+        log('engine restart stuck', 'state=%s' % (self._eng_state or '-'),
+            'idle=%.1fs' % STALL, 'level=%.3f' % level)
+        try:
+            self.engine.start(conf.get('device') or 'auto')
+        except Exception as exc:
+            log('engine restart failed', repr(exc))
+
+    def tick(self):
+        try:
+            self.reload_conf_if_changed()
+        except Exception as exc:
+            log('conf reload failed', repr(exc))
+        try:
+            self._watch_engine()
+        except Exception as exc:
+            log('engine watch failed', repr(exc))
+        try:
+            self._tick()
+        except Exception as exc:
+            import traceback
+            log('tick error', repr(exc))
+            log('tb', ' | '.join(traceback.format_exc().strip().splitlines()[-3:]))
+        finally:
+            self.root.after(120, self.tick)
+
+    def run(self):
+        self.root.mainloop()
+
+
+def main():
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except (AttributeError, OSError):
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except (AttributeError, OSError):
+            pass
+    kernel32 = ctypes.windll.kernel32
+    takeover = os.environ.get('FISHSUB_TAKEOVER') == '1'
+    if kernel32.CreateMutexW(None, False, 'FishSub_SingleInstance'):
+        if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            if not takeover:
+                return
+            time.sleep(2.0)                 # 换声道重启：等旧的退场再接管
+    app = App()
+    if '--settings' in sys.argv:
+        app.root.after(900, app.settings.show)
+    app.run()
+
+
+if __name__ == '__main__':
+    main()
