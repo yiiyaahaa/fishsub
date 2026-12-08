@@ -38,10 +38,15 @@ Copy-Item (Join-Path $repo "README.md")             $stage -Force
 Remove-Item (Join-Path $stage "docs") -Recurse -Force -ErrorAction SilentlyContinue
 
 # 2. 运行时与资源从源目录搬
-foreach ($dir in @("runtime", "app", "libs", "GameSub")) {
+foreach ($dir in @("runtime", "app", "libs")) {
     Write-Host "  复制 $dir …"
     Copy-Item (Join-Path $Src $dir) (Join-Path $stage $dir) -Recurse -Force
 }
+
+# GameSub 只带清单骨架：真库动辄几个 G，既超 Release 单资产上限，也不该随包分发
+New-Item -ItemType Directory (Join-Path $stage "GameSub") -Force | Out-Null
+Get-ChildItem (Join-Path $Src "GameSub") -Filter *.json -File |
+    Copy-Item -Destination (Join-Path $stage "GameSub") -Force
 
 # 3. 启动器 exe 从源目录取（由 csc 编译好的产物）
 $exe = Join-Path $Src "FishSub启动器.exe"
