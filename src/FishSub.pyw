@@ -1246,7 +1246,16 @@ class Bar:
             _bx = int(self.cfg['x'])
             # 右对齐用「配置整条宽度」的右缘做锚点，别拿当前(已收紧)宽度递推，
             # 否则每次收紧都把右缘往左挪一截，看着就是文字突然左移
-            nx = (_bx + full - need) if self.key == 'music' else (_bx + (full - need) // 2)
+            # 收紧后的窗口位置按这一条自己的对齐方式算：
+            # 右对齐贴整条右缘、左对齐贴整条左缘、居中放中间。
+            # 以前写死「music 右对齐、其余居中」，选了左对齐的条每收紧一次就被往右推一截。
+            _a = self.align_code()
+            if _a == 'e':
+                nx = _bx + full - need
+            elif _a == 'w':
+                nx = _bx
+            else:
+                nx = _bx + (full - need) // 2
             _vx, _vy, _vw, _vh = vrect()
             nx = max(_vx, min(nx, _vx + _vw - need))
             self.w = need
