@@ -282,9 +282,9 @@ DEFAULTS = dict(
           for k in BAR_KEYS})
 
 MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, WM_HOTKEY = 0x0001, 0x0002, 0x4000, 0x0312
-VK = dict(f1=0x70, f3=0x72, up=0x26, down=0x28, left=0x25, right=0x27)
-# Ctrl+F1 编辑布局 / Ctrl+F3 显隐；字号键是 Ctrl+Alt+↑↓；启动器只能手点
-VK_MODS = dict(f1=MOD_CONTROL, f3=MOD_CONTROL,
+VK = dict(f1=0x70, f2=0x71, up=0x26, down=0x28, left=0x25, right=0x27)
+# Ctrl+F1 编辑布局 / Ctrl+F2 开关启动器；字号键是 Ctrl+Alt+↑↓（全局显隐已删）
+VK_MODS = dict(f1=MOD_CONTROL, f2=MOD_CONTROL,
                up=MOD_CONTROL | MOD_ALT, down=MOD_CONTROL | MOD_ALT,
                left=MOD_CONTROL | MOD_ALT, right=MOD_CONTROL | MOD_ALT)
 
@@ -455,20 +455,29 @@ def front_exe():
 
 
 STOP_FLAG = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'stop.flag')
-_FE = {'t': 0.0, 'ok': True, 'name': ''}
+_FE = {'t': 0.0, 'ok': True, 'name': '', 'seen': 0.0}
 
 
 def in_game():
-    """只在游戏窗口在前台时返回 True（每 0.25 秒最多探一次）。"""
+    """只在游戏窗口在前台时返回 True（每 0.25 秒最多探一次）。
+
+    前台短暂抖动不给立刻收：全屏独占偶尔拿不到句柄、系统弹窗抢一下焦点，
+    都会让探测瞬间变 False；一 False 就整屏收掉 = 所有字幕一起一闪就没。
+    宽限 1 秒，真的切出去了才收。
+    """
     if not conf.get('game_only', True):
         return True
     now = time.monotonic()
-    if now - _FE['t'] > 0.25:          # 切窗后最多 0.25 秒就收，别在别人窗口上挂一秒
+    if now - _FE['t'] > 0.25:          # 切窗后最多 0.25 秒就重新探
         _FE['t'] = now
         _FE['name'] = front_exe()
         games = [x.strip().lower() for x in str(conf.get('game_process', '')).split(',') if x.strip()]
         _FE['ok'] = bool(_FE['name']) and any(g in _FE['name'] for g in games)
-    return _FE['ok']
+        if _FE['ok']:
+            _FE['seen'] = now
+    if _FE['ok']:
+        return True
+    return (now - _FE['seen']) < 1.0
 
 
 def vrect():
@@ -507,6 +516,10 @@ def load_conf():
                                              if kk in conf['bars'][bk]})
         else:
             conf[k] = loaded[k]
+    # visible 是僵尸键：主程序里 toggle() 已经 return 掉不再碰它，但 config.json
+    # 里还留着历史上被点成 false 的值。热重载一 load 就把它带进内存，五条字幕
+    # 当场被 _ov_hide 全清 —— 这就是「字出来一下就没了」的真凶。这里一律钉成 True。
+    conf['visible'] = True
     return conf
 
 
@@ -584,6 +597,7 @@ def save_conf(conf, keys=None):
 
 
 conf = load_conf()
+conf['visible'] = True          # 全局显隐已删除：永远显示
 
 
 def clock_us():
@@ -1034,15 +1048,17 @@ class Bar:
             self.place_default(self.root.winfo_screenwidth(), self.root.winfo_screenheight())
             self.cfg['placed'] = True
         x = int(self.cfg.get('x', 0))
-        x = min(max(vx, x), max(vx, vx + sw - self.w))
+        # 已迁移（tight）：cfg['x'] 就是收紧窗口的左边，夹到屏幕内即可；
+        # 未迁移：按老口径当「整条左边界」处理
+        _lim = (self.w if not self.cfg.get('tight') else max(200, self.w))
+        x = min(max(vx, x), max(vx, vx + sw - _lim))
         self.cfg['x'] = x
-        # 贴底是「结果」不是「开关」：只有当前 y 本身就压在下边缘时才钉底，
-        # 否则一律用拖出来的 y。这样把条拖到中间后，重新排版不会再被拽回底部。
+        # 不做吸附：拖到哪儿就放哪儿，只保证整条留在屏幕内。
+        # （以前一旦压到下边缘 8px 内就被钉死在底部，拖到"快贴底"也会被吸下去。）
         _y = int(self.cfg['y'])
-        if _y + self.h >= vy + sh - 8:
-            y = vy + sh - self.h
-        else:
-            y = min(max(vy, _y), vy + sh - self.h)
+        # 只做「别整条掉出屏幕」的最低限度夹取：顶边只要还在屏幕里就原样保留，
+        # 不按高度反推位置（按高度夹会让重进设置时整条上下跳一截）。
+        y = max(vy, min(_y, vy + sh - 40))
         if int(self.cfg['y']) != y:
             self.cfg['y'] = y
         self.win.geometry('%dx%d+%d+%d' % (self.w, self.h, x, y))
@@ -1214,14 +1230,9 @@ class Bar:
                 x = int(geo[1]) if len(geo) > 2 else 0
                 y = int(geo[2]) if len(geo) > 2 else 0
                 _vx, _vy, _vw, sh = vrect()
-                # 贴底的条：底边钉住、往上收（这样它始终压着屏幕最下沿，
-                # 不会把游戏原生字幕的可见区域让出来又挡住）；
-                # 没贴底的条：顶边钉住、往下收。
-                if y + self.h >= sh - 8:
-                    y = max(0, sh - want)
-                    self.cfg['y'] = y
-                else:
-                    y = max(0, y)
+                # 不吸附：高度变化时只保顶边不动（往下收），
+                # 不因为"靠近底边"就把整条钉到屏幕最下沿。
+                y = max(0, y)
                 self.h = want
                 self._fit_h = self.h
                 self.win.geometry('%dx%d+%d+%d' % (self.w, self.h, x, y))
@@ -1249,13 +1260,16 @@ class Bar:
             # 收紧后的窗口位置按这一条自己的对齐方式算：
             # 右对齐贴整条右缘、左对齐贴整条左缘、居中放中间。
             # 以前写死「music 右对齐、其余居中」，选了左对齐的条每收紧一次就被往右推一截。
-            _a = self.align_code()
-            if _a == 'e':
-                nx = _bx + full - need
-            elif _a == 'w':
-                nx = _bx
+            if self.cfg.get('tight'):
+                nx = _bx                       # 口径已统一：窗口左边就是配置左边
             else:
-                nx = _bx + (full - need) // 2
+                _a = self.align_code()
+                if _a == 'e':
+                    nx = _bx + full - need
+                elif _a == 'w':
+                    nx = _bx
+                else:
+                    nx = _bx + (full - need) // 2
             _vx, _vy, _vw, _vh = vrect()
             nx = max(_vx, min(nx, _vx + _vw - need))
             self.w = need
@@ -1368,6 +1382,16 @@ class Bar:
         else:
             bx = _ox + full // 2 - need // 2
         bx = max(_vx, min(bx, max(_vx, _vx + sw - need)))
+        # 统一坐标口径：cfg['x'] 从此存「收紧后文字盒的左边界」（也就是屏幕上真正画出来的位置），
+        # 不再存「整条设计宽度」的左边界。第一次在这里迁移，视觉上不跳。
+        if not self.cfg.get('tight'):
+            self.cfg['x'] = int(bx)
+            self.cfg['tight'] = True
+            try:
+                save_conf(conf, ['bars'])
+            except Exception:
+                pass
+            log('tight migrate', self.key, int(bx))
         # 高度按实际画了多少行算：折行不会再把最后一句挤掉
         _bottom = 0
         for it in items:
@@ -1439,11 +1463,20 @@ class Bar:
             self.win.attributes('-topmost', True)
             return
         if not conf['visible'] or not self.cfg.get('on', True):
+            _v = (bool(conf['visible']), bool(self.cfg.get('on', True)))
+            if getattr(self, '_vis_at', None) != _v:
+                self._vis_at = _v
+                log('hide', self.key, 'visible=%s on=%s' % _v)
             self._ov_hide()
             return
+        self._vis_at = None
         if not in_game():
+            if not getattr(self, '_nogame_at', 0.0):
+                self._nogame_at = time.monotonic()
+                log('hide', self.key, 'not in game', front_exe() or '-')
             self._ov_hide()
             return
+        self._nogame_at = 0.0
         if not any((t or '').strip() for t, _ in self.lines):
             if getattr(self, '_shown', False):
                 log('hide', self.key, 'no text', round(self.until - time.monotonic(), 1))
@@ -1455,6 +1488,7 @@ class Bar:
                 self.until = self._dying
                 return
             self._dying = 0.0
+            log('hide', self.key, 'expired', 'until_in=%.2f' % (self.until - time.monotonic()))
             self.until = 0.0
             self.lines = [('', False)] * len(self.labels)
             self.apply()
@@ -1492,7 +1526,9 @@ class Bar:
         self.drag = None
         _s = self.s() * float(self.cfg['scale'])
         self.cfg['x'] = max(0, int(self.win.winfo_x()))
+        self.cfg['tight'] = True
         self.cfg['y'] = max(0, int(self.win.winfo_y()))
+        self.cfg['h'] = int(self.win.winfo_height())
         # 拖动只改位置：不把窗口宽度写回 cfg['w']。
         # 写回去会两头坏：存收紧后的宽度 → 越拖越窄；存整条设计宽度 → 和 x 的参照系
         # 不一致，右对齐/居中的条一松手就往左跳（警情面板最明显）。宽度只由滚轮改 scale 决定。
@@ -1694,7 +1730,7 @@ class Settings:
                   relief='flat', font=(conf['font'], -15), width=12).place(x=290, y=286)
         tk.Button(win, text='关闭', command=win.destroy, bg='#2b2d31', fg='#d8dee9',
                   relief='flat', font=(conf['font'], -15), width=7).place(x=414, y=286)
-        tk.Label(win, text='Ctrl+F3 显隐   Ctrl+F1 编辑布局   Ctrl+Alt+↑↓ 字号',
+        tk.Label(win, text='Ctrl+F2 启动器   Ctrl+F1 编辑布局   Ctrl+Alt+↑↓ 字号',
                  bg='#1e1f22', fg='#7f8a99',
                  font=(conf['font'], -13)).place(x=22, y=344)
         tk.Label(win, text='编辑布局：拖条移动 · 滚轮等比缩放 · Esc 结束（自动保存）',
@@ -1784,16 +1820,14 @@ class App:
 
     def menu(self):
         m = tk.Menu(self.root, tearoff=0)
-        m.add_command(label='编辑布局…（Ctrl+F1）', command=self.begin_config)
-        m.add_command(label='启动器…', command=open_launcher)
-        m.add_command(label='字幕设置…（音频设备等）', command=self.settings.show)
+        m.add_command(label='打开启动器', command=open_launcher)
         m.add_command(label='重新探测设备', command=self.redetect)
-        m.add_command(label='显隐（Ctrl+F3）', command=self.toggle)
         m.add_separator()
         m.add_command(label='退出', command=self.quit)
         m.tk_popup(self.root.winfo_pointerx(), self.root.winfo_pointery())
 
     def toggle(self):
+        return          # 全局显隐功能已删除，这里只留个空壳免得别处引用报错
         conf['visible'] = not bool(conf['visible'])
         save_conf(conf, ['visible'])
         on = bool(conf['visible'])
@@ -1912,8 +1946,8 @@ class App:
             user32.DispatchMessageW(ctypes.byref(msg))
 
     def on_hotkey(self, name):
-        if name == 'f3':
-            self.toggle()
+        if name == 'f2':
+            open_launcher()          # 没有就拉起来；已经有了就在「显示 / 收进托盘」之间切
         elif name == 'f1':
             self.begin_config()
         elif name in ('up', 'down'):
@@ -2355,16 +2389,12 @@ class App:
                         log('music', _sig[0], 'cur', _sig[1], 'cues', _sig[2])
                     self.music_until = time.monotonic() + 8.0
                     lines = self.music_lines(music)
-                    if lines:
-                        # 只看歌词行：标题行永远有字，拿它判断会放过"整段空歌词"帧，
-                        # 表现为歌词一下清空一下回来（闪）
-                        blank = not any((t or '').strip()
-                                        for t, k in lines if k != 't')
-                        if blank:
-                            if time.monotonic() - getattr(self, 'last_lyric_at', 0) < 1.2:
-                                continue
-                        else:
-                            self.last_lyric_at = time.monotonic()
+                    # 只有「这一句真有词」才刷新。current_index=-1（句间空隙/间奏）时
+                    # 上游只给邻句、当前句为空，set 上去等于把刚唱的那句抹掉 —— 就是闪。
+                    # 空帧直接跳过，让 until(6s) 自然到期，下一句到了再整块替换。
+                    if lines and any((t or '').strip()
+                                     for t, k in lines if k != 't'):
+                        self.last_lyric_at = time.monotonic()
                         self.bars['music'].set_lines(lines, time.monotonic() + 6.0)
                 elif kind == 'police':
                     st = ev.get('status')

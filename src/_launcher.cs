@@ -92,6 +92,15 @@ class FishSubLauncher : Form
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
+        TopMost = true;          // 面板要能压在编辑布局之上
+        // Tk 的全屏遮罩也是 TOPMOST，谁最后抬谁在上面；隔一会儿重钉一次就压得住，且不抢焦点
+        var keepTop = new System.Windows.Forms.Timer { Interval = 700 };
+        keepTop.Tick += delegate
+        {
+            if (!Visible) return;
+            SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        };
+        keepTop.Start();
         Font = new Font("Microsoft YaHei UI", 9f);
 
         Add(20, 6, "FishSub", 22f, true, Color.FromArgb(127, 214, 255));
@@ -267,7 +276,7 @@ class FishSubLauncher : Form
         Btn("⛶  编辑布局 (Ctrl+F1)", 24, 440, true, 372, delegate { FullscreenConfig(); });
 
         Add(24, 494, "布局：Ctrl+F1 拖动 / 滚轮缩放，Esc 存盘", 8f, false, Color.FromArgb(95, 107, 120));
-        Add(24, 514, "Ctrl+F3 显隐 / Ctrl+F1 编辑布局", 8f, false, Color.FromArgb(95, 107, 120));
+        Add(24, 514, "Ctrl+F1 布局 / Ctrl+F2 启动器", 8f, false, Color.FromArgb(95, 107, 120));
 
         lbRepo = Add(24, 536, "资源包仓库：github.com/liusihang/Veyra-LocalizationPlus/releases", 8f, false, Color.FromArgb(110, 160, 220));
         lbRepo.AutoSize = true;
@@ -1276,6 +1285,10 @@ class FishSubLauncher : Form
     static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")]
     static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")]
+    static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+    const uint SWP_NOMOVE = 0x0002, SWP_NOSIZE = 0x0001, SWP_NOACTIVATE = 0x0010;
 
     [STAThread]
     static void Main()

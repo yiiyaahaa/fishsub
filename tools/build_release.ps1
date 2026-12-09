@@ -66,19 +66,27 @@ foreach ($junk in @("launcher.log", "fishsub.log", "stop.flag", "_md5.txt",
                     "stations_zh.json.bak", "song_station_web.json.bak")) {
     Remove-Item (Join-Path $stage $junk) -Force -ErrorAction SilentlyContinue
 }
-# 附一份默认配置，方便对不上时对照
-"{}" | Set-Content -Path (Join-Path $stage "config.default.json") -Encoding UTF8
-# 首发带一份干净的 config.json（不含个人信息）：别人的默认位置跟你调好的一致，第一次打开就整齐
-$cfgSrc = Join-Path $Src "config.json"
-if (Test-Path $cfgSrc) { Copy-Item $cfgSrc (Join-Path $stage "config.json") -Force }
+# 默认配置以仓库为准：不打本机 config（里面有 gta 路径、拖好的坐标）
+# 对照用的 default 与首跑的 config 用同一份，五条全开、位置交给程序自动排
+Copy-Item (Join-Path $repo "config.default.json") (Join-Path $stage "config.default.json") -Force
+Copy-Item (Join-Path $repo "config.default.json") (Join-Path $stage "config.json") -Force
 
 # 5. 打包
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Write-Host "打包 → $zipPath"
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::CreateFromDirectory(
-    $stage, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+# 走 tools\pack_zip.py：.NET 的 CreateFromDirectory 不设 zip 的 UTF-8 文件名标志，
+# 中文文件名在资源管理器里解压会乱码。没有 Python 才退回 .NET。
+$py = Get-Command python -ErrorAction SilentlyContinue
+if ($py) {
+    & python (Join-Path $repo "tools\pack_zip.py") $stage $zipPath
+    if ($LASTEXITCODE -ne 0) { throw "pack_zip.py 失败（$LASTEXITCODE）" }
+} else {
+    Write-Warning "没有 Python，改用 .NET 打包（中文文件名可能乱码）"
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $stage, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+}
 
 # 6. 校验
 $hash = (Get-FileHash $zipPath -Algorithm MD5).Hash.ToLower()
