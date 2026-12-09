@@ -195,16 +195,19 @@
 ## 目录结构
 
 ```
-FishSub启动器.exe    启动器（.NET Framework 4.x）
+FishSub启动器.exe    启动器（.NET Framework 4.x，单文件编译）
 FishSub.pyw          主程序：音频抓取、事件解析、字幕调度
 _overlay.py          全屏叠字（GDI 光栅化 → 分层窗口）
 _conf.py             配置读写（启动器与主程序共用的 JSON 桥）
-_packs.py            资源自检
-runtime\             内置 Python 3.12（引擎用）
-app\gamesub\         识别引擎（上游）
+_packs.py            资源自检（包装没装全）
+_prepare.py          警情包展开：.distribution\ → 能读的 sqlite / npy
+runtime\             内置 Python 3.12（引擎用，不用另装）
+app\gamesub\         识别引擎（上游 Veyra 2.2.4，见 LICENSE）
 libs\                引擎依赖
 GameSub\             资源包：resources.json + radio\ music\ npc\ police\
+  .distribution\    上游便携形态，展开完可以不管（点开头，默认隐藏）
 config.json          位置 / 字号 / 颜色 / 停留时长
+使用说明.txt          给玩家看的那份（比这个 README 更口语）
 ```
 
 ## 从源码跑
