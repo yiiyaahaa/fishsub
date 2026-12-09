@@ -517,6 +517,62 @@ def vrect():
         return 0, 0, 1920, 1080
 
 
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [('cbSize', ctypes.c_ulong),
+                ('rcMonitor', ctypes.wintypes.RECT),
+                ('rcWork', ctypes.wintypes.RECT),
+                ('dwFlags', ctypes.c_ulong)]
+
+
+def _mon_for(x=None, y=None, hwnd=None):
+    """某点/某窗口所在显示器的 (l, t, w, h)；拿不到返回 None。"""
+    try:
+        u = ctypes.windll.user32
+        u.MonitorFromPoint.restype = ctypes.c_void_p
+        u.MonitorFromPoint.argtypes = [ctypes.wintypes.POINT, ctypes.c_ulong]
+        u.MonitorFromWindow.restype = ctypes.c_void_p
+        u.MonitorFromWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        hmon = None
+        if hwnd:
+            hmon = u.MonitorFromWindow(ctypes.c_void_p(int(hwnd)), 2)
+        elif x is not None and y is not None:
+            hmon = u.MonitorFromPoint(ctypes.wintypes.POINT(int(x), int(y)), 2)
+        if not hmon:
+            return None
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        if u.GetMonitorInfoW(ctypes.c_void_p(hmon), ctypes.byref(mi)):
+            r = mi.rcMonitor
+            w, h = r.right - r.left, r.bottom - r.top
+            if w > 0 and h > 0:
+                return r.left, r.top, w, h
+    except Exception:
+        pass
+    return None
+
+
+def screen_rect(x=None, y=None):
+    """字幕居中、折行、夹边的基准屏。
+
+    多屏时优先 (x, y) 所在的那块，其次前台窗口（游戏）所在的那块，最后主屏。
+    以前一律用整块虚拟桌面，三屏横排时中心点落在三屏总宽的中间，字幕就整体偏到一边。
+    """
+    r = _mon_for(x, y)
+    if r:
+        return r
+    try:
+        r = _mon_for(hwnd=ctypes.windll.user32.GetForegroundWindow())
+        if r:
+            return r
+    except Exception:
+        pass
+    try:
+        u = ctypes.windll.user32
+        return 0, 0, u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+    except Exception:
+        return 0, 0, 1920, 1080
+
+
 def load_conf():
     conf = deep_defaults()
     try:
@@ -1221,7 +1277,7 @@ class Bar:
         extra = 0 if self.key == 'music' else int(7.2 * base)
         room = max(80, full - pad + extra)
         # 折行宽度至少给到屏幕的九成：地名再长也整行放得下，不会折半句
-        _vw = vrect()[2]
+        _vw = screen_rect(self.cfg.get('x'), self.cfg.get('y'))[2]
         room = max(room, _vw - int(96 * s))
         room = min(room, _vw - 60)
         # 折行判定再宽松一点：多塞一两个字，避免「就差一个中文」整句掉到第二行
@@ -1297,7 +1353,7 @@ class Bar:
                 geo = self.win.geometry().split('+')
                 x = int(geo[1]) if len(geo) > 2 else 0
                 y = int(geo[2]) if len(geo) > 2 else 0
-                _vx, _vy, _vw, sh = vrect()
+                _vx, _vy, _vw, sh = screen_rect(self.cfg.get('x'), self.cfg.get('y'))
                 # 不吸附：高度变化时只保顶边不动（往下收），
                 # 不因为"靠近底边"就把整条钉到屏幕最下沿。
                 y = max(0, y)
@@ -1340,7 +1396,7 @@ class Bar:
                     nx = _bx
                 else:
                     nx = _bx + (full - need) // 2
-            _vx, _vy, _vw, _vh = vrect()
+            _vx, _vy, _vw, _vh = screen_rect(self.cfg.get('x'), self.cfg.get('y'))
             nx = max(_vx, min(nx, _vx + _vw - need))
             self.w = need
             # 注意：不能把收紧后的 nx 写回 cfg['x']。
@@ -1444,7 +1500,7 @@ class Bar:
         for it in items:
             need = max(need, OVERLAY.text_width(it['text'], it['px'], it['bold']))
         need = int(need) + pad * 2
-        _vx, _vy, sw, _vh = vrect()
+        _vx, _vy, sw, _vh = screen_rect(self.cfg.get('x'), self.cfg.get('y'))
         _a = self.align_code()
         _ox = int(self.cfg.get('x', x))
         # 设计宽：居中 / 左对齐一律以它为基准。句子再长也不能把整条往右拖
@@ -1623,7 +1679,7 @@ class Bar:
         self.cfg['placed'] = True
         try:
             bottom = self.win.winfo_y() + self.win.winfo_height()
-            _vx, _vy, _vw, sh = vrect()
+            _vx, _vy, _vw, sh = screen_rect(self.cfg.get('x'), self.cfg.get('y'))
             self.cfg['anchor'] = 'bottom' if (_vy + sh) - bottom <= 64 else 'top'
         except tk.TclError:
             self.cfg['anchor'] = 'top'
