@@ -1,40 +1,50 @@
 # -*- coding: utf-8 -*-
-"""把暂存目录打成发行 zip。
-
-用 Python 的 zipfile 而不是 .NET 的 CreateFromDirectory：后者写中文文件名时
-不设 UTF-8 标志位（general purpose bit 11），Windows 资源管理器解压会按系统
-代码页解释，`FishSub启动器.exe`、`使用说明.txt` 会变成乱码。zipfile 遇到
-非 ASCII 名会自动置位，解压出来就是原名。
-
-用法：python tools/pack_zip.py <暂存目录> <输出 zip>
-"""
+"""把当前目录打成发布 zip（不含字幕库、日志、配置、备份文件）。"""
 import os
 import sys
 import zipfile
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+SKIP_DIRS = {'__pycache__', '.prepare-', '_incoming'}
+SKIP_NAMES = {'stop.flag', 'config.json', 'fishsub.log', 'launcher.log'}
+SKIP_EXT = ('.pyc', '.log')
+# 别用 '_rel' 这种宽前缀：scipy/stats/_relative_risk.py 会被一起排掉，
+# 引擎每次启动都 ModuleNotFoundError，字幕进程就变成「反复重启」。
+SKIP_PREFIX = ('.bak', '_release_body', '_relnotes', '_rel_tmp')
+DB_EXT = ('.sqlite', '.sqlite3', '.db', '.index.json', '.npy', '.bin', '.zst', '.zlib')
+
+
+def wanted(path, name):
+    if name in SKIP_NAMES or name.startswith(SKIP_PREFIX) or '.bak' in name or name.endswith('_new.exe') or name.endswith('.err.log'):
+        return False
+    if name.lower().endswith(SKIP_EXT) or name.lower().endswith('.zip'):
+        return False
+    rel = os.path.relpath(path, HERE).replace('\\', '/')
+    # GameSub 里只带两份清单：资源库本体、用户丢进去的 zip 一律不进发布包
+    if rel == 'GameSub/resources.json' or rel == 'GameSub/resources.available.json':
+        return True
+    if rel.startswith('GameSub/'):
+        return False
+    return True
+
 
 def main():
-    if len(sys.argv) != 3:
-        raise SystemExit("用法: python pack_zip.py <src_dir> <out.zip>")
-    root, out = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
-    if not os.path.isdir(root):
-        raise SystemExit("找不到暂存目录: %s" % root)
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    if os.path.exists(out):
-        os.remove(out)
-
-    count = 0
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-        for base, dirs, files in os.walk(root):
-            dirs.sort()
-            for name in sorted(files):
-                full = os.path.join(base, name)
-                rel = os.path.relpath(full, root).replace(os.sep, "/")
-                z.write(full, rel)
-                count += 1
-    size = round(os.path.getsize(out) / 1048576, 1)
-    print("打包完成：%d 个文件 → %s (%s MB)" % (count, out, size))
+    out = sys.argv[1] if len(sys.argv) > 1 else 'FishSub-v1.6-win64.zip'
+    tmp = out + '.tmp'
+    n = 0
+    with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        for root, dirs, files in os.walk(HERE):
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+            for f in files:
+                p = os.path.join(root, f)
+                if not wanted(p, f):
+                    continue
+                arc = os.path.relpath(p, HERE).replace('\\', '/')
+                z.write(p, arc)
+                n += 1
+    os.replace(tmp, out)
+    print('%s  %d entries  %.1f MB' % (out, n, os.path.getsize(out) / 1048576))
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

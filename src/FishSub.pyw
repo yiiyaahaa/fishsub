@@ -304,7 +304,7 @@ def launcher_windows():
         if n:
             buf = ctypes.create_unicode_buffer(n + 1)
             u.GetWindowTextW(hwnd, buf, n + 1)
-            if buf.value == LAUNCHER_TITLE:
+            if buf.value.startswith(LAUNCHER_TITLE):
                 pid = ctypes.c_ulong()
                 u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
                 out.append((hwnd, pid.value))
@@ -334,7 +334,8 @@ def open_launcher():
     try:
         u = ctypes.windll.user32
         kill_extra_launchers()
-        h = u.FindWindowW(None, LAUNCHER_TITLE)
+        wins = launcher_windows()
+        h = wins[0][0] if wins else 0
         if h:
             if u.IsWindowVisible(h):
                 u.ShowWindow(h, 0)      # SW_HIDE
@@ -786,6 +787,7 @@ class Engine:
         self.level = 0.0        # 当前抓到的声音大小（0~1，带衰减），给看门狗判断"有没有声音"
 
         self.gen = 0            # 每次 start() 加一，旧的音频/读线程看到代次变了就退场
+        self._no_res_at = 0.0   # worker 报「No recognition resources」的时刻（monotonic）
 
     def log(self, *parts):
         log('[engine]', *parts)
@@ -807,9 +809,14 @@ class Engine:
                    '--device', self.device if str(self.device).startswith('loopback:')
                    else self._first_loopback(), '--json', '--no-web']
         try:
+            # worker 的 stderr 别丢：它一崩就重启，不落盘就永远查不到原因
+            try:
+                _err = open(os.path.join(HERE, 'engine.err'), 'ab', buffering=0)
+            except OSError:
+                _err = subprocess.DEVNULL
             self.proc = subprocess.Popen(
                 cmd, cwd=HERE, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, env=env,
+                stderr=_err, env=env,
                 creationflags=0x08000000, bufsize=0)
         except OSError as exc:
             self.log('spawn failed', exc)
@@ -835,11 +842,13 @@ class Engine:
                 proc.kill()
             except OSError:
                 pass
-        stream, self.stream = self.stream, None
+        # 音频流只 stop_stream 打断阻塞的 read，close 交给 _audio 线程的 finally。
+        # 原来在这里直接 close：read 还在跑，WASAPI 内部堆被写坏 ->
+        # 0xC0000374 HEAP_CORRUPTION，正是「反复重启」时随机崩的原因。
+        stream = self.stream
         if stream is not None:
             try:
                 stream.stop_stream()
-                stream.close()
             except Exception:
                 pass
 
@@ -885,6 +894,10 @@ class Engine:
                 continue
             if isinstance(ev, dict) and (ev.get('event') or ev.get('state')):
                 self.events.put(ev)
+                if (ev.get('event') == 'error'
+                        and 'No recognition resources' in str(ev.get('message') or '')):
+                    # 没下字幕库：重开多少次都一样，别每 8 秒拉一个新进程
+                    self._no_res_at = time.monotonic()
         self.log('worker exited', proc.poll())
 
     def _audio(self, my=None):
@@ -1498,8 +1511,16 @@ class Bar:
 
     def tick(self):
         if self.config_mode:
-            self.win.deiconify()
-            self.win.attributes('-topmost', True)
+            # 编辑面板被关掉（Esc / 完成 / 直接 destroy）之后 config_mode 没复位时，
+            # 这里每 120ms 对着已销毁的 .!toplevelN 调 deiconify -> TclError 刷屏
+            try:
+                if not self.win.winfo_exists():
+                    raise tk.TclError('gone')
+                self.win.deiconify()
+                self.win.attributes('-topmost', True)
+            except tk.TclError:
+                self.config_mode = False
+                self._shown = False
             return
         if not conf['visible'] or not self.cfg.get('on', True):
             _v = (bool(conf['visible']), bool(self.cfg.get('on', True)))
@@ -1980,6 +2001,8 @@ class App:
     def _hotkeys(self):
         user32 = ctypes.windll.user32
         for name, vk in VK.items():
+            if name == 'f2':
+                continue        # F2 交给启动器自己注册：字幕没跑时也能开关启动器
             user32.RegisterHotKey(None, hash(name) & 0x7FFF,
                                   VK_MODS.get(name, MOD_CONTROL) | MOD_NOREPEAT, vk)
         log('hotkeys', sorted(VK))
@@ -2398,7 +2421,7 @@ class App:
         return self.bars['radio']
 
     def _tick(self):
-        if os.path.exists(STOP_FLAG):
+        if os.path.exists(STOP_FLAG) and (time.time() - os.path.getmtime(STOP_FLAG)) < 30:
             try:
                 os.remove(STOP_FLAG)
             except OSError:
@@ -2615,6 +2638,10 @@ class App:
         if not in_game():
             self._last_audio = now          # 不在游戏里就不算卡住
             return
+        no_res = float(getattr(self.engine, '_no_res_at', 0.0) or 0.0)
+        if no_res and now - no_res < 600:
+            # 资源包没下：重启也起不来，10 分钟内别再 spawn
+            return
         st = (self._eng_state or '').upper()
         if st and st not in ('SEARCHING', ''):
             return
@@ -2661,6 +2688,13 @@ class App:
 
 
 def main():
+    # 进程级崩溃（0xC0000005 这种）不打 traceback，必须开 faulthandler 才抓得到栈。
+    try:
+        import faulthandler as _fh
+        _fp = open(os.path.join(HERE, 'crash.log'), 'a', buffering=1)
+        _fh.enable(_fp, all_threads=True)
+    except Exception:
+        pass
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except (AttributeError, OSError):
@@ -2669,6 +2703,10 @@ def main():
         except (AttributeError, OSError):
             pass
     kernel32 = ctypes.windll.kernel32
+    # 声明参数类型：不声明时 ctypes 可能把 str 按 ANSI 传，
+    # CreateMutexW 会把名字当乱码，启动器 OpenExisting 就打不开。
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
     takeover = os.environ.get('FISHSUB_TAKEOVER') == '1'
     if kernel32.CreateMutexW(None, False, 'FishSub_SingleInstance'):
         if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS

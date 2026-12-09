@@ -1,4 +1,5 @@
 using System;
+using System.Text;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -8,7 +9,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: System.Reflection.AssemblyFileVersion("1.6.5")]
+[assembly: System.Reflection.AssemblyFileVersion("1.6.16")]
 
 class FishSubLauncher : Form
 {
@@ -39,6 +40,8 @@ class FishSubLauncher : Form
     Label[] packLb = new Label[4];
     Button[] packDl = new Button[4];
     bool packBusy;
+    bool unzipDone;      // 刚解压完：按钮留成「✓ 解压完成」，直到又出现新 zip
+    DateTime statusHoldAt = DateTime.MinValue;   // 这条状态是「流程在说话」，定时器别抢
     Button btnUnzip;                    // 「GameSub 里有 zip」时出现的那个一键解压按钮
     int zipLogLeft = 12;
     int packIdx = -1;
@@ -51,6 +54,9 @@ class FishSubLauncher : Form
     string gtaPath = "";
     string[] gameNames = new string[] { "game_scarlett_master", "PlayGTAVI", "GTA6", "Larp" };
     bool gameWas = false;
+    DateTime lastManualStop = DateTime.MinValue;   // 用户自己点了「关闭字幕」
+    DateTime lastRevive = DateTime.MinValue;       // 上次自动拉起字幕
+
     System.Windows.Forms.Timer followTimer;
     volatile bool followBusy = false;
     static readonly string[] BAR_KEYS = { "music", "radio", "npc", "station", "policehud" };
@@ -77,7 +83,7 @@ class FishSubLauncher : Form
             python = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
                   + @"\Programs\Python\Python312\python.exe";
 
-        Text = "FishSub 启动器 v1.6.5";
+        Text = "FishSub 启动器 v1.6.16";
         AutoScaleMode = AutoScaleMode.None;   // 坐标我们自己按 K 乘，不让 WinForms 再算一遍
         try
         {
@@ -238,6 +244,16 @@ class FishSubLauncher : Form
                 EnsureWatchdog();
                 Log("started in tray");
             }
+            // 等一次 CheckPacks 跑完（.distribution 形态会被判成 needs-prepare），
+            // 再自动就地展开：用户把包解压进来就完事，不用自己去找按钮。
+            var t0 = new System.Windows.Forms.Timer();
+            t0.Interval = 2500;
+            t0.Tick += delegate (object s2, EventArgs e)
+            {
+                t0.Stop(); t0.Dispose();
+                AutoPrepareIfNeeded();
+            };
+            t0.Start();
         };
 
 
@@ -250,9 +266,10 @@ class FishSubLauncher : Form
         for (int i = 0; i < 4; i++)
         {
             int idx = i;
-            packLb[i] = Add(52 + i * 88, 344, PACK_NAMES[i] + " …", 9f, false, Color.FromArgb(154, 167, 182));
+            packLb[i] = Add(52 + i * 100, 344, PACK_NAMES[i] + " …", 9f, false, Color.FromArgb(154, 167, 182));
             packLb[i].AutoSize = true;
-            packDl[i] = Btn("下载", 52 + i * 88 + 48, 341, false, 40, delegate { DownloadPack(idx); });
+            // 「警情 ✗」比「警情」宽一个字符，按钮要再往右让一格，否则会被标签压住
+            packDl[i] = Btn("下载", 52 + i * 100 + 62, 341, false, 38, delegate { DownloadPack(idx); });
             packDl[i].Height = S(22);
             packDl[i].Font = new Font("Microsoft YaHei UI", 8f);
             packDl[i].Visible = false;
@@ -279,7 +296,7 @@ class FishSubLauncher : Form
         btnUnzip.Visible = false;
         btnUnzip.Font = new Font("Microsoft YaHei UI", 9f);
 
-        Add(24, 494, "资源包 zip 丢进 GameSub 文件夹 → 点「一键解压」", 8f, false, Color.FromArgb(95, 107, 120));
+        Add(24, 494, "资源包 zip 丢进 GameSub → 点「一键解压」；显示 ✗ 的点右侧【展开】", 8f, false, Color.FromArgb(95, 107, 120));
         Add(24, 514, "Ctrl+F1 布局 / Ctrl+F2 启动器", 8f, false, Color.FromArgb(95, 107, 120));
 
         lbRepo = Add(24, 536, "资源包仓库：github.com/liusihang/Veyra-LocalizationPlus/releases", 8f, false, Color.FromArgb(110, 160, 220));
@@ -441,9 +458,21 @@ class FishSubLauncher : Form
     void RefreshZipButton()
     {
         if (btnUnzip == null) return;
+        // 解压 / 下载进行中：按钮文字由流程自己推，定时器和 Activated 不许来改，
+        // 否则多包解压到第二个时会被刷回「一键解压 (1)」。
+        if (packBusy) return;
         int n = FindZips().Length;
-        btnUnzip.Text = "📦  一键解压 (" + n + ")";
-        btnUnzip.Visible = n > 0;
+        if (n > 0)
+        {
+            unzipDone = false;
+            btnUnzip.Enabled = true;
+            btnUnzip.Text = "📦  一键解压 (" + n + ")";
+            btnUnzip.Visible = true;
+            return;
+        }
+        // 刚解压完：按钮留成结果，不要一闪就消失
+        if (unzipDone) { btnUnzip.Visible = true; return; }
+        btnUnzip.Visible = false;
     }
 
     void UnzipAll()
@@ -453,6 +482,9 @@ class FishSubLauncher : Form
         if (zips.Length == 0) { CheckPacks(); return; }
         packBusy = true;
         btnUnzip.Enabled = false;
+        btnUnzip.Visible = true;
+        btnUnzip.Text = "📦  正在解压 (" + zips.Length + ")…";
+        Status("正在解压 " + zips.Length + " 个资源包…", Color.FromArgb(200, 190, 150));
         var th = new Thread(delegate ()
         {
             int ok = 0;
@@ -463,32 +495,72 @@ class FishSubLauncher : Form
                     string z = zips[i];
                     string nm = System.IO.Path.GetFileName(z);
                     int idx = i + 1, total = zips.Length;
-                    BeginInvoke((Action)delegate { Status("解压 " + nm + "（" + idx + "/" + total + "）…", Color.FromArgb(200, 190, 150)); });
+                    BeginInvoke((Action)delegate
+                    {
+                        btnUnzip.Text = "📦  正在解压 " + idx + "/" + total + "…";
+                        Status("解压 " + nm + "（" + idx + "/" + total + "）…", Color.FromArgb(200, 190, 150));
+                    });
                     Log("unzip start " + nm);
                     InstallZip(z);
                     try { System.IO.File.Delete(z); } catch (Exception de) { Log("zip delete failed " + de.Message); }
                     ok++;
                     Log("unzip done " + nm);
                 }
-                BeginInvoke((Action)delegate { Status("正在展开字幕数据（首次 1~3 分钟，别关窗口）…", Color.FromArgb(200, 190, 150)); });
+                BeginInvoke((Action)delegate
+                {
+                    btnUnzip.Text = "📦  正在展开字幕数据…";
+                    Status("正在展开字幕数据（首次 1~3 分钟，别关窗口）…", Color.FromArgb(200, 190, 150));
+                });
                 RunPrepare();
                 int cnt = ok;
-                BeginInvoke((Action)delegate { Status("已解压 " + cnt + " 个包 · 资源就绪", Color.FromArgb(120, 190, 140)); });
+                BeginInvoke((Action)delegate
+                {
+                    unzipDone = true;
+                    btnUnzip.Text = "✓  解压完成";
+                    btnUnzip.Enabled = false;
+                    btnUnzip.Visible = true;
+                    StatusHold("已解压 " + cnt + " 个包 · 资源就绪", Color.FromArgb(120, 190, 140));
+                });
             }
             catch (Exception e)
             {
                 Log("unzip fail: " + e);
                 string m = e.Message;
-                BeginInvoke((Action)delegate { Status("解压失败：" + m, Color.FromArgb(240, 150, 150)); });
+                BeginInvoke((Action)delegate
+                {
+                    btnUnzip.Text = "📦  一键解压";
+                    Status("解压失败：" + m, Color.FromArgb(240, 150, 150));
+                });
             }
             finally
             {
-                packBusy = false;
-                BeginInvoke((Action)delegate { btnUnzip.Enabled = true; CheckPacks(); });
+                int done = ok;
+                BeginInvoke((Action)delegate
+                {
+                    packBusy = false;
+                    if (done <= 0) { btnUnzip.Enabled = true; btnUnzip.Text = "📦  一键解压"; }
+                    DelayCheckPacks(600);
+                });
             }
         });
         th.IsBackground = true;
         th.Start();
+    }
+
+    // 解压收尾：先把「解压完成 / 解压失败」留在按钮和状态栏上，过一会儿再刷新。
+    // 之前是直接 CheckPacks()：zip 已经被删掉，RefreshZipButton 立刻 n=0 → 按钮隐藏，
+    // 用户全程只看到按钮不见，不知道成没成。
+    void DelayCheckPacks(int ms)
+    {
+        if (ms <= 0) { CheckPacks(); return; }
+        var t = new System.Windows.Forms.Timer();
+        t.Interval = ms;
+        t.Tick += delegate (object s, EventArgs e)
+        {
+            t.Stop(); t.Dispose();
+            CheckPacks();
+        };
+        t.Start();
     }
 
     bool PackOk(string k)
@@ -506,10 +578,14 @@ class FishSubLauncher : Form
             bool ok = st == "ok";   // 没查到 = 缺
             if (packLb[i] != null)
             {
-                packLb[i].Text = PACK_NAMES[i] + (ok ? " ✓" : (st == "needs-prepare" ? " ✗ 待展开" : " ✗"));
+                packLb[i].Text = PACK_NAMES[i] + (ok ? " ✓" : " ✗");
                 packLb[i].ForeColor = ok ? Color.FromArgb(120, 190, 140) : Color.FromArgb(240, 150, 150);
             }
-            if (packDl[i] != null) packDl[i].Visible = !ok;
+            if (packDl[i] != null)
+            {
+                packDl[i].Visible = !ok;
+                if (!ok) packDl[i].Text = (st == "needs-prepare") ? "展开" : "下载";
+            }
         }
         // 缺包的那一条直接禁用，点了也开不出来
         for (int i = 0; i < chkOn.Length; i++)
@@ -531,6 +607,23 @@ class FishSubLauncher : Form
         }
     }
 
+    // 便携形态（.distribution 还在、正式文件没展开）→ 启动后自己就地展开，不重下。
+    void AutoPrepareIfNeeded()
+    {
+        if (packBusy) return;
+        for (int i = 0; i < PACK_KEYS.Length; i++)
+        {
+            string st;
+            if (packs.TryGetValue(PACK_KEYS[i], out st) && st == "needs-prepare")
+            {
+                Log("auto prepare " + PACK_KEYS[i]);
+                StatusHold("检测到 " + PACK_NAMES[i] + " 还没展开，正在自动展开…", Color.FromArgb(200, 190, 150));
+                DownloadPack(i);
+                return;
+            }
+        }
+    }
+
     // ---------- 资源包下载：拉上游 release，解压进 GameSub ----------
     void DownloadPack(int i)
     {
@@ -541,6 +634,9 @@ class FishSubLauncher : Form
             || HasDistribution(PACK_KEYS[i]))
         {
             packBusy = true;
+            packDl[i].Text = "展开中";
+            StatusHold("正在展开 " + PACK_NAMES[i] + " 的字幕数据（首次 1~3 分钟，别关窗口）…",
+                   Color.FromArgb(200, 190, 150));
             System.Threading.Tasks.Task.Run(delegate
             {
                 try
@@ -555,7 +651,7 @@ class FishSubLauncher : Form
                 finally
                 {
                     packBusy = false;
-                    BeginInvoke((Action)delegate { CheckPacks(); });
+                    BeginInvoke((Action)delegate { packDl[i].Text = "下载"; CheckPacks(); });
                 }
             });
             return;
@@ -582,8 +678,13 @@ class FishSubLauncher : Form
                 packBusy = false;
                 BeginInvoke((Action)delegate
                 {
-                    foreach (var b in packDl)
-                        if (b != null) b.Text = "下载";
+                    for (int j = 0; j < packDl.Length; j++)
+                    {
+                        if (packDl[j] == null) continue;
+                        string st2;
+                        packDl[j].Text = (packs.TryGetValue(PACK_KEYS[j], out st2) && st2 == "needs-prepare")
+                            ? "展开" : "下载";
+                    }
                     packIdx = -1;
                     CheckPacks();
                     if (!busy)
@@ -686,7 +787,12 @@ class FishSubLauncher : Form
         if (!got)
             throw new Exception("所有下载地址都失败：" + (lastErr == null ? "unknown" : lastErr.Message));
 
-        BeginInvoke((Action)delegate { Status("解压安装中…", Color.FromArgb(200, 190, 150)); });
+        BeginInvoke((Action)delegate
+        {
+            if (packIdx >= 0 && packIdx < packDl.Length && packDl[packIdx] != null)
+                packDl[packIdx].Text = "解压中";
+            Status("解压安装中…", Color.FromArgb(200, 190, 150));
+        });
         zipLogLeft = 12;
         InstallZip(zip);
         try { System.IO.File.Delete(zip); } catch { }
@@ -768,7 +874,7 @@ class FishSubLauncher : Form
             Log("prepare skipped: runtime/_prepare.py missing");
             return;
         }
-        BeginInvoke((Action)delegate { Status("展开字幕资源（首次 1~3 分钟，别关窗口）…", Color.FromArgb(200, 190, 150)); });
+        BeginInvoke((Action)delegate { StatusHold("展开字幕资源（首次 1~3 分钟，别关窗口）…", Color.FromArgb(200, 190, 150)); });
         var psi = new System.Diagnostics.ProcessStartInfo(py, "\"" + script + "\" \"" + gs + "\"");
         psi.UseShellExecute = false;
         psi.CreateNoWindow = true;
@@ -782,7 +888,7 @@ class FishSubLauncher : Form
             {
                 string m = line;
                 Log("prepare: " + m);
-                BeginInvoke((Action)delegate { Status(m, Color.FromArgb(200, 190, 150)); });
+                BeginInvoke((Action)delegate { StatusHold(m, Color.FromArgb(200, 190, 150)); });
             }
             string err = p.StandardError.ReadToEnd();
             p.WaitForExit();
@@ -807,6 +913,28 @@ class FishSubLauncher : Form
             MergeDir(d, System.IO.Path.Combine(to, System.IO.Path.GetFileName(d)));
     }
 
+    // Mutex 偶尔会误判（例如进程刚起、mutext 还没建好），这里用命令行再确认一次。
+    bool PythonwAlive()
+    {
+        try
+        {
+            var q = new ManagementObjectSearcher(
+                "SELECT ProcessId,CommandLine FROM Win32_Process WHERE Name='pythonw.exe'");
+            foreach (ManagementObject o in q.Get())
+            {
+                try
+                {
+                    string cl = o["CommandLine"] as string;
+                    if (cl != null && cl.IndexOf("FishSub.pyw", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+                }
+                catch { }
+            }
+        }
+        catch { }
+        return false;
+    }
+
     bool GameRunning()
     {
         foreach (var n in gameNames)
@@ -825,6 +953,21 @@ class FishSubLauncher : Form
         if (!autoFollow || followBusy) return;
         bool g = GameRunning();
         bool r = Running();
+        // 守护：游戏还在跑，但字幕进程掉了（自己崩了 / 被别的程序清了）→ 拉回来。
+        // 用户自己点「关闭字幕」后 60 秒内不拉，免得按了又自动起来。
+        if (g && !r && !PythonwAlive()
+            && (DateTime.Now - lastManualStop).TotalSeconds > 60
+            && (DateTime.Now - lastRevive).TotalSeconds > 45)
+        {
+            lastRevive = DateTime.Now;
+            gameWas = true;
+            Log("follow revive game=true running=false");
+            StatusHold("字幕没在跑，正在重新拉起…", Color.FromArgb(255, 204, 102));
+            // 这里不能走 Go()：Go 一进去就 StopAll（写 stop.flag + 杀进程），
+            // 而字幕是冷启动（加载 runtime + 索引要十几秒），会被自己反复掐死。
+            ThreadPool.QueueUserWorkItem(delegate { SpawnPyw(); });
+            return;
+        }
         if (g == gameWas) return;          // 只认"开/关游戏"这个跳变，手动点关闭不会被立刻拉起来
         gameWas = g;
         followBusy = true;
@@ -875,6 +1018,31 @@ class FishSubLauncher : Form
                 return (o["CommandLine"] ?? "").ToString();
         }
         return "";
+    }
+
+    // Ctrl+F2：任何时刻都能把启动器叫出来 / 收回去。
+    // 以前这个热键是 FishSub.pyw 注册的，字幕没在跑时按 F2 就是死的 —— 收进托盘后找回不来。
+    const int WM_HOTKEY = 0x0312;
+    const uint MOD_CONTROL = 0x0002, MOD_NOREPEAT = 0x4000, VK_F2 = 0x71;
+    const int HOTKEY_F2 = 0x4F32;
+    [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h, int id, uint mod, uint vk);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h, int id);
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        try { RegisterHotKey(Handle, HOTKEY_F2, MOD_CONTROL | MOD_NOREPEAT, VK_F2); }
+        catch { }
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_F2)
+        {
+            if (Visible) HideToTray(); else ShowTray();
+            return;
+        }
+        base.WndProc(ref m);
     }
 
     void HideToTray()
@@ -1047,14 +1215,16 @@ class FishSubLauncher : Form
 
     bool Running()
     {
+        // 先看进程：Mutex 那条路偶尔认不到（进程刚起 / 名字不同），
+        // 只靠它会让守护把活着的实例当没在跑，反复拉起、互相顶掉。
+        if (PythonwAlive()) return true;
         try
         {
-            using (var m = Mutex.OpenExisting(MUTEX)) return true;
+            using (var m = Mutex.OpenExisting("FishSub_SingleInstance"))
+                return true;
         }
-        catch
-        {
-            return false;
-        }
+        catch { }
+        return false;
     }
 
     void StopWatchdog()
@@ -1130,6 +1300,7 @@ class FishSubLauncher : Form
     }
     void StopAll(bool report, string hint)
     {
+        if (report) lastManualStop = DateTime.Now;
         if (hint != null) Status(hint, Color.FromArgb(255, 204, 102));
         int n = 0;
         try
@@ -1141,6 +1312,7 @@ class FishSubLauncher : Form
         if (!Running())
         {
             Log("stop by flag");
+            try { System.IO.File.Delete(here + "\\stop.flag"); } catch { }
             if (report) Status("已关闭", Color.FromArgb(255, 158, 199));
             return;
         }
@@ -1165,6 +1337,35 @@ class FishSubLauncher : Form
         catch { }
         Log("stop " + n);
         if (report) Status(n > 0 ? "已关闭 " + n + " 个进程" : "本来就没在跑", Color.FromArgb(255, 158, 199));
+    }
+
+    // 只拉起、不先杀：给「守护式跟随」用。
+    void SpawnPyw()
+    {
+        try
+        {
+            string args = "\"" + here + "\\FishSub.pyw\"";
+            var psi = new ProcessStartInfo(pyw, args)
+            {
+                WorkingDirectory = here,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            try
+            {
+                psi.EnvironmentVariables.Remove("PYTHONHOME");
+                psi.EnvironmentVariables.Remove("PYTHONPATH");
+                psi.EnvironmentVariables.Remove("PYTHONSTARTUP");
+            }
+            catch { }
+            using (var p = Process.Start(psi))
+            {
+                Thread.Sleep(3000);
+                if (p.HasExited) Log("spawn " + args + " -> exited立刻 code=" + p.ExitCode);
+                else Log("spawn " + args + " -> alive");
+            }
+        }
+        catch (Exception ex) { Log("spawn failed " + ex.Message); }
     }
 
     void Go(bool withSettings, string hint)
@@ -1245,6 +1446,12 @@ class FishSubLauncher : Form
         th.Start();
     }
 
+    void StatusHold(string text, Color fg)
+    {
+        statusHoldAt = DateTime.Now;
+        Status(text, fg);
+    }
+
     void Status(string text, Color fg)
     {
         state.Text = text;
@@ -1256,7 +1463,8 @@ class FishSubLauncher : Form
 
     void Tick()
     {
-        if (!busy)
+        // 解压/展开/下载在跑的时候别抢状态栏；刚说完一句结果也留 6 秒
+        if (!busy && !packBusy && (DateTime.Now - statusHoldAt).TotalSeconds > 6)
         {
             if (Running()) Status("● 运行中", Color.FromArgb(102, 209, 122));
             else Status("○ 未运行", Color.FromArgb(141, 151, 163));
@@ -1517,6 +1725,43 @@ class FishSubLauncher : Form
     static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
     const uint SWP_NOMOVE = 0x0002, SWP_NOSIZE = 0x0001, SWP_NOACTIVATE = 0x0010;
 
+    delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc cb, IntPtr p);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextLengthW(IntPtr h);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+
+    static int PidOf(IntPtr h)
+    {
+        uint pid = 0;
+        GetWindowThreadProcessId(h, out pid);
+        return (int)pid;
+    }
+
+    static string ExeOf(int pid)
+    {
+        try { return Process.GetProcessById(pid).MainModule.FileName; }
+        catch { return null; }
+    }
+
+    // 标题带版本号（FishSub 启动器 v1.6.16），精确匹配会一个都找不到 → 拿前缀比。
+    static IntPtr FindLauncherWindow()
+    {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr h, IntPtr l)
+        {
+            int n = GetWindowTextLengthW(h);
+            if (n > 0)
+            {
+                var sb = new StringBuilder(n + 2);
+                GetWindowTextW(h, sb, sb.Capacity);
+                if (sb.ToString().StartsWith("FishSub 启动器")) { found = h; return false; }
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
     [STAThread]
     static void Main()
     {
@@ -1528,12 +1773,36 @@ class FishSubLauncher : Form
         }
         catch { }
         // 单实例：已经有启动器就把那个叫到前面，自己退出
-        IntPtr old = FindWindow(null, "FishSub 启动器");
+        IntPtr old = FindLauncherWindow();
         if (old != IntPtr.Zero)
         {
-            ShowWindow(old, 9);
-            SetForegroundWindow(old);
-            return;
+            // 同一个 exe 的重复启动 → 把已有窗口叫到前面，自己退出。
+            // 但若是「另一个目录里的旧版启动器」占着这个位置（典型：玩家装了两份），
+            // 留着它就会一直顶着旧版本，新版本永远起不来 → 直接收掉它再继续。
+            int oldPid = PidOf(old);
+            string oldExe = ExeOf(oldPid);
+            bool sameExe = false;
+            try
+            {
+                sameExe = oldExe != null && string.Equals(
+                    System.IO.Path.GetFullPath(oldExe),
+                    System.IO.Path.GetFullPath(Application.ExecutablePath),
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            catch { }
+            if (sameExe)
+            {
+                ShowWindow(old, 9);
+                SetForegroundWindow(old);
+                return;
+            }
+            try
+            {
+                Process.GetProcessById(oldPid).Kill();
+                try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "launcher.log"), DateTime.Now.ToString("HH:mm:ss") + " took over old launcher pid=" + oldPid + " exe=" + (oldExe ?? "?") + Environment.NewLine); } catch { }
+                Thread.Sleep(500);
+            }
+            catch { }
         }
         Application.EnableVisualStyles();
         bool trayMode = false;
