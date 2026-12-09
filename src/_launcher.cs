@@ -8,6 +8,8 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
+[assembly: System.Reflection.AssemblyFileVersion("1.6.1")]
+
 class FishSubLauncher : Form
 {
     const string MUTEX = "FishSub_SingleInstance";
@@ -79,7 +81,7 @@ class FishSubLauncher : Form
             if (File.Exists(rp)) python = rp;
         }
 
-        Text = "FishSub 启动器";
+        Text = "FishSub 启动器 v1.6.1";
         AutoScaleMode = AutoScaleMode.None;   // 坐标我们自己按 K 乘，不让 WinForms 再算一遍
         try
         {

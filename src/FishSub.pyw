@@ -1057,11 +1057,19 @@ class Bar:
                         _need = max(_need, OVERLAY.text_width(_t, _nx, False))
         except Exception:
             _need = 0
-        self.full_w = int(max(200, _base, _need + 32))   # 整条的长度：位置锚点（cfg['x']）按它算
+        # 整条宽度只由配置/设计宽决定，绝不再跟着单句文字长短伸缩：
+        # 一旦把 _need 算进来，换成一句更长的对白整条就横着变宽，
+        # 居中/右对齐的条表现成「一会儿左一会儿右」，进出设置时又会因为
+        # 示例文字和真实文字不同而变长变短。
+        self.full_w = int(max(200, _base))
+        # 文字比整条宽时缩字号把它装进去（宽度不动，只让这一句的字小一点）。
+        if _need and _need + 32 > self.full_w:
+            px = max(10, int(round(px * float(self.full_w - 32) / float(_need))))
+            line_h = max(px + 4, int(px * 1.28))
         _a0 = self.align_code()
-        # 设置模式：左/右对齐的条画短一点（好拓），但贴边那一侧仍按整条对齐；
-        # 居中的条不能缩（窗口比整条窄会拖不到边）。
-        self.w = min(self.full_w, 760) if (self.config_mode and _a0 in ('e', 'w')) else self.full_w
+        # 设置模式和运行态一律同宽：以前左右对齐的条在设置里画成 760，
+        # 退出后恢复整条宽，同样表现为「进一次设置就变长变短」。
+        self.w = self.full_w
         self.h = line_h * lines + int(2 * s)   # 只留 2px 防边缘抗锯齿裁切，不再留 8px 空档
         vx, vy, sw, sh = vrect()
         if auto and not self.cfg.get('placed'):
