@@ -1445,6 +1445,8 @@ class Bar:
             self.until = 0.0
         else:
             self.until = hold if hold else max(self.until, time.monotonic() + _need)
+        log('until', self.key, 'hold_in=%s' % (('%.1f' % (hold - time.monotonic())) if hold else 'None'),
+            'until_in=%.2f' % (self.until - time.monotonic()), 'hold_conf=%s' % conf.get('hold'))
         # 显示交给 tick()：只有游戏在前台才 deiconify。
         # 这里原来无条件 deiconify，后台每来一句就会在桌面上闪 120ms。
 
