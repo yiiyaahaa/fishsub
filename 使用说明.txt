@@ -37,6 +37,17 @@ GTA6（Veyra 本地化版）中文字幕工具：
   · 点它，按顺序解压：按钮文字变成「📦 正在解压 1/3…」
   · 解完自动展开、自动删 zip，面板上的 ✗ 当场变 ✓
 
+上游的包里四个文件名长这样（年份和日期会变，认名字前半段就行）：
+
+    LocalizationPlus-Database-Police-2026.12.7.zip    警情，约 2.0 GB
+    LocalizationPlus-Database-NPC-2026.12.7.zip       路人，约 170 MB
+    LocalizationPlus-Database-Music-2026.12.7.zip     歌词，约 70 MB
+    LocalizationPlus-Database-Radio-2026.12.7.zip     电台，约 60 MB
+
+丢进 GameSub 的根目录（别放进 radio\ 或 police\ 里）。
+启动器扫的是「GameSub 下所有 .zip」，名字不用改、也不用重命名；
+唯一会跳过的是你自己的 FishSub-vX-win64.zip，别把它丢进去。
+
 警情包（Police，2 GB）会多一步「展开」：解压 10 秒、展开 40 秒左右，
 状态栏有进度，期间别关窗口。
 
