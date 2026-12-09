@@ -51,6 +51,7 @@ def dump():
         b = c.get('bars', {}).get(k, {})
         out.append('on_%s=%d' % (k, 1 if b.get('on', True) else 0))
         out.append('scale_%s=%s' % (k, b.get('scale', 1.0)))
+        out.append('align_%s=%s' % (k, b.get('align') or ('e' if k == 'music' else 'c')))
     sys.stdout.write('\n'.join(out) + '\n')
 
 
@@ -105,6 +106,12 @@ def apply_pairs(pairs):
                     vv = v.strip()
                     if vv == '' or (len(vv) == 7 and vv[0] == '#'):
                         bars[name]['color'] = vv
+            elif k.startswith('align_'):
+                name = k[6:]
+                if name in bars:
+                    vv = v.strip()
+                    if vv in ('w', 'c', 'e'):
+                        bars[name]['align'] = vv
             elif k == 'device':
                 vv = v.strip()
                 if vv == '' or vv == 'auto' or vv.startswith('loopback:'):

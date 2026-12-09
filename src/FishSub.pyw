@@ -277,7 +277,8 @@ DEFAULTS = dict(
     game_only=True, game_process='larp,game_scarlett_master', align='right',
     last_station='',
     bars={k: dict(x=0, y=0, w=BAR_WIDTH[k], scale=1.0, lines=BAR_LINES[k],
-                   on=True, placed=False, color='')
+                   on=True, placed=False, color='',
+                   align=('e' if k == 'music' else 'c'))
           for k in BAR_KEYS})
 
 MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, WM_HOTKEY = 0x0001, 0x0002, 0x4000, 0x0312
@@ -552,7 +553,7 @@ def save_conf(conf, keys=None):
             for bk, bv in (conf.get('bars') or {}).items():
                 dv = dbars.get(bk) or {}
                 if isinstance(bv, dict) and isinstance(dv, dict):
-                    for kk in ('color', 'anchor'):
+                    for kk in ('color', 'anchor', 'align'):
                         if kk in dv:
                             bv[kk] = dv.get(kk) or ''
         # gta 路径只有启动器写（选 GTA 启动程序），主程序内存里那份是旧的，
@@ -568,7 +569,7 @@ def save_conf(conf, keys=None):
                     for bk, bv in (conf.get('bars') or {}).items():
                         dv = dbars.get(bk) or {}
                         if isinstance(bv, dict) and isinstance(dv, dict):
-                            for kk in ('color', 'anchor'):
+                            for kk in ('color', 'anchor', 'align'):
                                 # 这两个键只有启动器写，磁盘永远权威，避免改了又被写回
                                 if kk in dv:
                                     bv[kk] = dv.get(kk) or ''
@@ -1046,9 +1047,9 @@ class Bar:
             self.cfg['y'] = y
         self.win.geometry('%dx%d+%d+%d' % (self.w, self.h, x, y))
         bg = '#161d2b' if self.config_mode else TRANSPARENT
-        al = 'right' if self.key == 'music' else 'center'
-        anc = {'left': 'w', 'center': 'center', 'right': 'e'}.get(al, 'e')
-        jus = {'left': 'left', 'center': 'center', 'right': 'right'}.get(al, 'right')
+        al = {'w': 'left', 'c': 'center', 'e': 'right'}[self.align_code()]
+        anc = {'left': 'w', 'center': 'center', 'right': 'e'}[al]
+        jus = {'left': 'left', 'center': 'center', 'right': 'right'}[al]
         self.shadows = []
         for i in range(lines):
             sh = tk.Label(self.panel, bg=bg, fg='#000000',
@@ -1127,7 +1128,7 @@ class Bar:
         s = self.s()
         base = self.px()
         fam = conf['font']
-        al = 'right' if self.key == 'music' else 'center'
+        al = {'w': 'left', 'c': 'center', 'e': 'right'}[self.align_code()]
         jus = {'left': 'left', 'center': 'center', 'right': 'right'}.get(al, 'right')
         pad = int(44 * s)
         full = max(200, getattr(self, 'full_w', self.w))
@@ -1135,7 +1136,10 @@ class Bar:
         # 居中三条（电台/路人/警情）两侧各多给两字半的空档
         extra = 0 if self.key == 'music' else int(7.2 * base)
         room = max(80, full - pad + extra)
-        room = min(room, vrect()[2] - 60)
+        # 折行宽度至少给到屏幕的九成：地名再长也整行放得下，不会折半句
+        _vw = vrect()[2]
+        room = max(room, _vw - int(96 * s))
+        room = min(room, _vw - 60)
         # 折行判定再宽松一点：多塞一两个字，避免「就差一个中文」整句掉到第二行
         wrap_room = max(120, int(room * 1.07) + int(14 * s))
 
@@ -1283,6 +1287,15 @@ class Bar:
                 pass
 
     # ---- 运行态：整屏分层窗口绘制
+    def align_code(self):
+        """这一条的对齐：w 左 / c 中 / e 右（配置里写的，缺省按老样子）。"""
+        a = str(self.cfg.get('align') or '').strip()
+        if a in ('w', 'c', 'e'):
+            return a
+        # 兼容旧配置里可能写的中文/英文长词
+        return {'left': 'w', 'center': 'c', 'right': 'e'}.get(a,
+               'e' if self.key == 'music' else 'c')
+
     def push_overlay(self, sizes, gaps, x, y):
         if OVERLAY is None:
             return
@@ -1292,10 +1305,9 @@ class Bar:
         # 折行要用到的可用宽度（和 apply() 里一致）
         _s = self.s()
         full = max(200, getattr(self, 'full_w', self.w))
-        _extra = 0 if self.key == 'music' else int(7.2 * self.px())
-        room = max(80, full - int(44 * _s) + _extra)
-        room = max(120, int(room * 1.07) + int(14 * _s))
-        room = min(room, vrect()[2] - 60)
+        # 折行宽度：给足屏幕宽度，长地名不折、不截；整条本身的宽度只用来定位置
+        _vx0, _vy0, _sw0, _vh0 = vrect()
+        room = max(160, _sw0 - int(96 * _s))
         items = []
         ly = 0
         for (px, kind, text, _wrap, _ls, _nl, _chunks0), g in zip(sizes, gaps):
@@ -1307,7 +1319,7 @@ class Bar:
                                          and any('\u4e00' <= ch <= '\u9fff' for ch in _tx)) else 0
                 _rgb = _hex_rgb(self.cfg.get('color') if kind == 'c' else None,
                                 KIND_FG.get(kind, '#cfd8e3'))
-                _align = 'e' if self.key == 'music' else 'center'
+                _align = {'w': 'w', 'c': 'center', 'e': 'e'}[self.align_code()]
                 _chunks = _chunks0 or [text]
                 _lh = int(px * (1.24 if kind in ('t', 'c') else 1.30))
                 _oy = ly
@@ -1327,15 +1339,22 @@ class Bar:
         need = int(need) + pad * 2
         w = int(self.w)
         _vx, _vy, sw, _vh = vrect()
-        if self.key == 'music':
+        _a = self.align_code()
+        _ox = int(self.cfg.get('x', x))
+        if _a == 'e':
             # 右缘固定在配置整条的右边界（= cfg x + full），与窗口是否收紧无关
-            right = min(int(self.cfg.get('x', x)) + full, sw)
-            bx = right - need
+            bx = min(_ox + full, sw) - need
+        elif _a == 'w':
+            bx = _ox
         else:
-            cx = int(self.cfg.get('x', x)) + full // 2
-            bx = cx - need // 2
-        bx = max(0, min(bx, max(0, sw - need)))
-        self._ov_item = {'rect': (bx, int(y), need, int(self.h)),
+            bx = _ox + full // 2 - need // 2
+        bx = max(_vx, min(bx, max(_vx, _vx + sw - need)))
+        # 高度按实际画了多少行算：折行不会再把最后一句挤掉
+        _bottom = 0
+        for it in items:
+            _bottom = max(_bottom, int(it['y']) + int(it['lineH']))
+        rect_h = int(max(self.h, _bottom))
+        self._ov_item = {'rect': (bx, int(y), need, rect_h),
                          'plate': (12, 18, 28, 0), 'lines': items}
         OVERLAY.render_all(self.parent_items())
 

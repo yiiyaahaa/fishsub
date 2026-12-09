@@ -25,6 +25,8 @@ class FishSubLauncher : Form
     string[] barColor;
     bool[] colorTouched;      // 只有用户动过才写回，别覆盖别处刚设的颜色
     Button[] swatch;
+    Button[] alignBtn;
+    string[] barAlign;
     System.Windows.Forms.Timer saveTimer;
     NotifyIcon tray;
     Label lbFollow;
@@ -161,6 +163,8 @@ class FishSubLauncher : Form
         barColor = new string[BAR_KEYS.Length];
         colorTouched = new bool[BAR_KEYS.Length];
         swatch = new Button[BAR_KEYS.Length];
+        alignBtn = new Button[BAR_KEYS.Length];
+        barAlign = new string[BAR_KEYS.Length];
         for (int i = 0; i < BAR_KEYS.Length; i++)
         {
             int idx = i;
@@ -192,6 +196,27 @@ class FishSubLauncher : Form
             swatch[i] = sw;
             barColor[i] = "";
             PaintSwatch(i);
+
+            // 对齐：点一下在 左 → 中 → 右 之间循环
+            var ab = new Button
+            {
+                Location = new Point(S(24 + col * 150 + 86), S(261 + row * 24)),
+                Size = new Size(S(28), S(18)),
+                FlatStyle = FlatStyle.Flat,
+                Text = "",
+                TabStop = false,
+                Cursor = Cursors.Hand,
+                Font = new Font("Microsoft YaHei UI", 8f)
+            };
+            ab.FlatAppearance.BorderColor = Color.FromArgb(96, 108, 124);
+            ab.FlatAppearance.BorderSize = 1;
+            ab.ForeColor = Color.FromArgb(200, 210, 222);
+            ab.Click += delegate { CycleAlign(idx); };
+            Controls.Add(ab);
+            ab.BringToFront();
+            alignBtn[i] = ab;
+            barAlign[i] = (BAR_KEYS[i] == "music") ? "e" : "c";
+            PaintAlign(i);
         }
 
 
@@ -735,6 +760,26 @@ class FishSubLauncher : Form
         }
     }
 
+    static string AlignText(string a)
+    {
+        if (a == "w") return "左";
+        if (a == "e") return "右";
+        return "中";
+    }
+
+    void PaintAlign(int i)
+    {
+        if (alignBtn[i] == null) return;
+        alignBtn[i].Text = AlignText(barAlign[i]);
+    }
+
+    void CycleAlign(int i)
+    {
+        barAlign[i] = (barAlign[i] == "e") ? "c" : (barAlign[i] == "c" ? "w" : "e");
+        PaintAlign(i);
+        SaveConf();
+    }
+
     void PickColor(int i)
     {
         using (var dlg = new ColorDialog())
@@ -1031,6 +1076,12 @@ class FishSubLauncher : Form
         {
             if (d.TryGetValue("on_" + BAR_KEYS[i], out v)) { chkOn[i] = v != "0"; PaintChk(i); }
             if (d.TryGetValue("color_" + BAR_KEYS[i], out v)) { barColor[i] = v.Trim(); PaintSwatch(i); }
+            if (d.TryGetValue("align_" + BAR_KEYS[i], out v))
+            {
+                string a = v.Trim();
+                if (a == "w" || a == "c" || a == "e") barAlign[i] = a;
+                PaintAlign(i);
+            }
         }
         // gta 路径带中文，stdout 走代码页会乱，单独从 UTF-8 文件读
         try
@@ -1058,6 +1109,7 @@ class FishSubLauncher : Form
         for (int i = 0; i < BAR_KEYS.Length; i++)
         {
             sb.Append(" on_").Append(BAR_KEYS[i]).Append('=').Append(chkOn[i] ? 1 : 0);
+            sb.Append(" align_").Append(BAR_KEYS[i]).Append('=').Append(barAlign[i]);
             if (colorTouched[i])
                 sb.Append(" color_").Append(BAR_KEYS[i]).Append('=').Append(barColor[i] ?? "");
         }
