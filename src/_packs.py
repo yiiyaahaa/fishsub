@@ -27,6 +27,14 @@ def write_available(conf, oks):
     return dst, len(keep)
 
 
+def _has_distribution(rid):
+    """上游便携包没展开时不叫缺，叫「装好了但还没 prepare」。"""
+    prefix = {'police_unified': 'police', 'npc': 'npc'}.get(rid)
+    if not prefix:
+        return False
+    d = os.path.join(GS, '.distribution', prefix)
+    return os.path.isdir(d) and any(os.scandir(d))
+
 def main():
     try:
         conf = json.load(io.open(os.path.join(GS, 'resources.json'), encoding='utf-8'))
@@ -50,7 +58,8 @@ def main():
                     break
         miss = [p for p in need if not os.path.exists(os.path.join(GS, p.replace('/', os.sep)))]
         oks[rid] = not miss
-        out.append('%s=%s' % (BAR.get(rid, rid), 'ok' if not miss else 'missing'))
+        state = 'ok' if not miss else ('needs-prepare' if _has_distribution(rid) else 'missing')
+        out.append('%s=%s' % (BAR.get(rid, rid), state))
         if miss:
             out.append('# %s missing %d: %s' % (rid, len(miss), ', '.join(miss[:3])))
     dst, n = write_available(conf, oks)

@@ -42,7 +42,7 @@ class FishSubLauncher : Form
 
     Label lbRepo;
     const string REPO_URL = "https://github.com/liusihang/Veyra-LocalizationPlus/releases";
-    Dictionary<string, bool> packs = new Dictionary<string, bool>();
+    Dictionary<string, string> packs = new Dictionary<string, string>();
     bool autoFollow = true;
     TextBox tbGta;
     string gtaPath = "";
@@ -389,7 +389,7 @@ class FishSubLauncher : Form
                     if (t.Length == 0 || t[0] == '#') continue;
                     int i = t.IndexOf('=');
                     if (i <= 0) continue;
-                    packs[t.Substring(0, i)] = t.Substring(i + 1) == "ok";
+                    packs[t.Substring(0, i)] = t.Substring(i + 1).Trim();
                 }
             }
         }
@@ -397,14 +397,22 @@ class FishSubLauncher : Form
         PaintPacks();
     }
 
+    bool PackOk(string k)
+    {
+        string st;
+        return packs.TryGetValue(k, out st) && st == "ok";
+    }
+
     void PaintPacks()
     {
         for (int i = 0; i < PACK_KEYS.Length; i++)
         {
-            bool ok = packs.ContainsKey(PACK_KEYS[i]) && packs[PACK_KEYS[i]];   // 没查到 = 缺
+            string st;
+            packs.TryGetValue(PACK_KEYS[i], out st);
+            bool ok = st == "ok";   // 没查到 = 缺
             if (packLb[i] != null)
             {
-                packLb[i].Text = PACK_NAMES[i] + (ok ? " ✓" : " ✗");
+                packLb[i].Text = PACK_NAMES[i] + (ok ? " ✓" : (st == "needs-prepare" ? " ✗ 待展开" : " ✗"));
                 packLb[i].ForeColor = ok ? Color.FromArgb(120, 190, 140) : Color.FromArgb(240, 150, 150);
             }
             if (packDl[i] != null) packDl[i].Visible = !ok;
@@ -415,9 +423,8 @@ class FishSubLauncher : Form
             string k = BAR_KEYS[i];
             // 电台名的名字来自电台念白，也可能从音乐里反查，所以电台或歌词有一个就能用
             bool ok = (k == "station")
-                ? ((packs.ContainsKey("radio") && packs["radio"]) ||
-                   (packs.ContainsKey("music") && packs["music"]))
-                : (packs.ContainsKey(k) && packs[k]);
+                ? (PackOk("radio") || PackOk("music"))
+                : PackOk(k);
             if (!ok && chkOn[i])
             {
                 chkOn[i] = false;
@@ -434,6 +441,30 @@ class FishSubLauncher : Form
     void DownloadPack(int i)
     {
         if (packBusy) return;
+        // 包已经解压进来了、只差展开（.distribution 还在）→ 别重下 2 GB，就地展开。
+        string st;
+        if (packs.TryGetValue(PACK_KEYS[i], out st) && st == "needs-prepare")
+        {
+            packBusy = true;
+            System.Threading.Tasks.Task.Run(delegate
+            {
+                try
+                {
+                    RunPrepare();
+                }
+                catch (Exception e)
+                {
+                    Log("prepare fail: " + e);
+                    BeginInvoke((Action)delegate { Status("展开失败：" + e.Message, Color.FromArgb(240, 150, 150)); });
+                }
+                finally
+                {
+                    packBusy = false;
+                    BeginInvoke((Action)delegate { CheckPacks(); });
+                }
+            });
+            return;
+        }
         packBusy = true;
         packIdx = i;
         string kw = PACK_ASSET[i];
@@ -564,6 +595,7 @@ class FishSubLauncher : Form
         zipLogLeft = 12;
         InstallZip(zip);
         try { System.IO.File.Delete(zip); } catch { }
+        RunPrepare();
         Log("pack installed: " + name);
     }
 
@@ -617,6 +649,53 @@ class FishSubLauncher : Form
         try { System.IO.Directory.Delete(tmp, true); } catch { }
     }
 
+    // 上游警察包是「便携下载形态」：.zst 压缩的 sqlite + .delta.zlib 增量，
+    // 必须展开成 police/unified.tracks.sqlite 等成品，_packs.py 才认。
+    // 另外三个包是直接可用形态，这里检测不到 .distribution 就直接跳过。
+    void RunPrepare()
+    {
+        string gs = System.IO.Path.Combine(here, "GameSub");
+        string dist = System.IO.Path.Combine(gs, ".distribution");
+        string need = System.IO.Path.Combine(gs, "prepare-needed.txt");
+        if (!System.IO.Directory.Exists(dist) || !System.IO.File.Exists(need)) return;
+        string ready = System.IO.Path.Combine(gs, "prepare-ready.txt");
+        try
+        {
+            if (System.IO.File.Exists(ready) &&
+                System.IO.File.ReadAllText(ready).Trim() == System.IO.File.ReadAllText(need).Trim())
+                return;
+        }
+        catch { }
+        string py = System.IO.Path.Combine(here, "runtime", "python.exe");
+        string script = System.IO.Path.Combine(here, "_prepare.py");
+        if (!System.IO.File.Exists(py) || !System.IO.File.Exists(script))
+        {
+            Log("prepare skipped: runtime/_prepare.py missing");
+            return;
+        }
+        BeginInvoke((Action)delegate { Status("展开字幕资源（首次 1~3 分钟，别关窗口）…", Color.FromArgb(200, 190, 150)); });
+        var psi = new System.Diagnostics.ProcessStartInfo(py, "\"" + script + "\" \"" + gs + "\"");
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        psi.WorkingDirectory = here;
+        using (var p = System.Diagnostics.Process.Start(psi))
+        {
+            string line;
+            while ((line = p.StandardOutput.ReadLine()) != null)
+            {
+                string m = line;
+                Log("prepare: " + m);
+                BeginInvoke((Action)delegate { Status(m, Color.FromArgb(200, 190, 150)); });
+            }
+            string err = p.StandardError.ReadToEnd();
+            p.WaitForExit();
+            if (p.ExitCode != 0)
+                throw new Exception(err.Trim().Length > 0 ? err.Trim() : "资源展开失败");
+        }
+        Log("prepare done");
+    }
     static void MergeDir(string from, string to)
     {
         System.IO.Directory.CreateDirectory(to);
