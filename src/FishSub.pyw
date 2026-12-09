@@ -1170,10 +1170,20 @@ class Bar:
             nlines = len(chunks)
             wrap = nlines > 1
             fg = fg_for(kind)
-            lb.configure(text=text, fg=fg, justify=jus,
+            # anchor 必须在每次 apply 时一起改：改对齐后 label 是复用的，
+            # 只改 justify 不改 anchor，示例框仍按旧对齐贴边（看起来"往右偏"）
+            _anc = {'left': 'w', 'center': 'center', 'right': 'e'}[al]
+            lb.configure(text=text, fg=fg, justify=jus, anchor=_anc,
                          wraplength=(wrap_room if wrap else 0),
                          font=(fam, -px, 'bold' if kind == 'c' else 'normal'))
             sizes.append((px, kind, text, wrap, f.metrics('linespace'), nlines, chunks))
+
+        _anc_all = {'left': 'w', 'center': 'center', 'right': 'e'}[al]
+        for _sh in getattr(self, 'shadows', []):
+            try:
+                _sh.configure(justify=jus, anchor=_anc_all)
+            except Exception:
+                pass
 
         # 紧凑行距：按各自字高排，整体在窗内垂直居中；换行的行按实际行数占高
         gaps = []
