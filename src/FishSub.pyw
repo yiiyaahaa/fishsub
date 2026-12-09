@@ -1039,8 +1039,29 @@ class Bar:
         px = self.px()
         lines = max(1, min(6, int(self.cfg['lines'])))
         line_h = max(px + 4, int(px * 1.28))
-        self.w = int(max(200, int(self.cfg['w'])) * s * float(self.cfg['scale']))
-        self.full_w = self.w          # 条身最多这么宽，实际宽度按文字收紧
+        # w 一律不低于内置设计宽（BAR_WIDTH）：config.json 里的 w 会被旧版本、
+        # 启动器、热重载在不同时候写成 320/820 两个值，跟着它走设置模式就是
+        # 480 的窄框、运行态是 1230 的宽条，拖到最右的 x 会被重新夹一遍。
+        _wv = max(200, int(self.cfg.get('w') or 0), int(BAR_WIDTH.get(self.key, 320)))
+        _base = int(_wv * s * float(self.cfg['scale']))
+        # 设置模式和运行态必须同宽：只看 cfg['w'] 的话，配置里 w 一旦被启动器
+        # 或旧版本写成另一个值，设置里是 480 的窄框、运行时是 1230 的宽条，
+        # 拖到「最右」的 x 会被按宽条重新夹一遍，看着就往左缩。
+        # 这里把文字实际宽度也算进来，两边取大的那个。
+        _need = 0
+        try:
+            if OVERLAY is not None:
+                _nx = self.px()
+                for _t in self.texts_now():
+                    if _t:
+                        _need = max(_need, OVERLAY.text_width(_t, _nx, False))
+        except Exception:
+            _need = 0
+        self.full_w = int(max(200, _base, _need + 32))   # 整条的长度：位置锚点（cfg['x']）按它算
+        _a0 = self.align_code()
+        # 设置模式：左/右对齐的条画短一点（好拓），但贴边那一侧仍按整条对齐；
+        # 居中的条不能缩（窗口比整条窄会拖不到边）。
+        self.w = min(self.full_w, 760) if (self.config_mode and _a0 in ('e', 'w')) else self.full_w
         self.h = line_h * lines + int(2 * s)   # 只留 2px 防边缘抗锯齿裁切，不再留 8px 空档
         vx, vy, sw, sh = vrect()
         if auto and not self.cfg.get('placed'):
@@ -1050,7 +1071,7 @@ class Bar:
         x = int(self.cfg.get('x', 0))
         # 已迁移（tight）：cfg['x'] 就是收紧窗口的左边，夹到屏幕内即可；
         # 未迁移：按老口径当「整条左边界」处理
-        _lim = (self.w if not self.cfg.get('tight') else max(200, self.w))
+        _lim = self.full_w
         x = min(max(vx, x), max(vx, vx + sw - _lim))
         self.cfg['x'] = x
         # 不做吸附：拖到哪儿就放哪儿，只保证整条留在屏幕内。
@@ -1061,7 +1082,14 @@ class Bar:
         y = max(vy, min(_y, vy + sh - 40))
         if int(self.cfg['y']) != y:
             self.cfg['y'] = y
-        self.win.geometry('%dx%d+%d+%d' % (self.w, self.h, x, y))
+        # 窗口比整条窄时，按对齐方式把窗口贴到对应那一侧（跟 on_release 的反算互为逆）
+        _wx = x
+        if self.full_w > self.w:
+            if _a0 == 'e':
+                _wx = x + self.full_w - self.w
+            elif _a0 == 'c':
+                _wx = x + (self.full_w - self.w) // 2
+        self.win.geometry('%dx%d+%d+%d' % (self.w, self.h, _wx, y))
         bg = '#161d2b' if self.config_mode else TRANSPARENT
         al = {'w': 'left', 'c': 'center', 'e': 'right'}[self.align_code()]
         anc = {'left': 'w', 'center': 'center', 'right': 'e'}[al]
@@ -1250,7 +1278,9 @@ class Bar:
             need = min(full, int(need + 28 * s))
             step = max(80, int(160 * s))
             need = max(int(120 * s), (need + step - 1) // step * step)
-        if need and need != self.w and getattr(self, 'drag', None) is None:
+        # 设置模式不收紧：面板里必须画「整条」宽度，跟运行态的 full_w 一致，
+        # 否则面板是 480 的窄框、运行时是 1230 的宽条，拖到最右的右缘对不上。
+        if need and need != self.w and getattr(self, 'drag', None) is None and not self.config_mode:
             geo = self.win.geometry().split('+')
             cx = int(geo[1]) if len(geo) > 2 else int(self.cfg['x'])
             cy = int(geo[2]) if len(geo) > 2 else int(self.cfg['y'])
@@ -1289,8 +1319,10 @@ class Bar:
             # 行尾是全角标点时，那个标点占满一格、墨迹只占左半格，
             # 墨迹重心会往左偏半个字宽——盒子整体往右挪半格把它补回来
             _tx = (text or '').rstrip()
+            # 左对齐的条没有「标点墨迹偏左」问题，补偿反而会把整行顶出半格
             _pull = (int(px * 0.5)
-                     if _tx and _tx[-1] in '。，、！？；：' and any('\u4e00' <= ch <= '\u9fff' for ch in _tx)
+                     if (self.align_code() != 'w' and _tx and _tx[-1] in '。，、！？；：'
+                         and any('\u4e00' <= ch <= '\u9fff' for ch in _tx))
                      else 0)
             lb.place(x=_pull, y=y, width=self.w - _pull, height=g)
             sh = self.shadows[i] if i < len(getattr(self, 'shadows', [])) else None
@@ -1348,7 +1380,7 @@ class Bar:
                 # 行尾是全角标点时，那个标点占一格、墨迹只占左半格，
                 # 居中会把整行的视觉重心往左拉——往右补四分之一字宽
                 _tx = (text or '').rstrip()
-                _dx = int(px * 0.25) if (_tx and _tx[-1] in '。，、！？；：'
+                _dx = int(px * 0.25) if (self.align_code() != 'w' and _tx and _tx[-1] in '。，、！？；：'
                                          and any('\u4e00' <= ch <= '\u9fff' for ch in _tx)) else 0
                 _rgb = _hex_rgb(self.cfg.get('color') if kind == 'c' else None,
                                 KIND_FG.get(kind, '#cfd8e3'))
@@ -1370,10 +1402,11 @@ class Bar:
         for it in items:
             need = max(need, OVERLAY.text_width(it['text'], it['px'], it['bold']))
         need = int(need) + pad * 2
-        w = int(self.w)
         _vx, _vy, sw, _vh = vrect()
         _a = self.align_code()
         _ox = int(self.cfg.get('x', x))
+        # 实际这句比设计宽还长时，右边界要跟着放宽，否则 bx 会算成负数被夹到左边
+        full = max(full, need)
         if _a == 'e':
             # 右缘固定在配置整条的右边界（= cfg x + full），与窗口是否收紧无关
             bx = min(_ox + full, sw) - need
@@ -1382,16 +1415,7 @@ class Bar:
         else:
             bx = _ox + full // 2 - need // 2
         bx = max(_vx, min(bx, max(_vx, _vx + sw - need)))
-        # 统一坐标口径：cfg['x'] 从此存「收紧后文字盒的左边界」（也就是屏幕上真正画出来的位置），
-        # 不再存「整条设计宽度」的左边界。第一次在这里迁移，视觉上不跳。
-        if not self.cfg.get('tight'):
-            self.cfg['x'] = int(bx)
-            self.cfg['tight'] = True
-            try:
-                save_conf(conf, ['bars'])
-            except Exception:
-                pass
-            log('tight migrate', self.key, int(bx))
+        # cfg['x'] 永远是「整条设计宽度的左边界」；这里只算画在哪，不回写。
         # 高度按实际画了多少行算：折行不会再把最后一句挤掉
         _bottom = 0
         for it in items:
@@ -1527,8 +1551,17 @@ class Bar:
             return
         self.drag = None
         _s = self.s() * float(self.cfg['scale'])
-        self.cfg['x'] = max(0, int(self.win.winfo_x()))
-        self.cfg['tight'] = True
+        # 窗口比整条窄时，先把窗口左边还原成「整条左边」再存，
+        # 否则下次进设置会被整条宽度重新夹一遍，看着就往左跳。
+        _wx = int(self.win.winfo_x())
+        _cx = _wx
+        if self.full_w > self.w:
+            _al = self.align_code()
+            if _al == 'e':
+                _cx = _wx - (self.full_w - self.w)
+            elif _al == 'c':
+                _cx = _wx - (self.full_w - self.w) // 2
+        self.cfg['x'] = max(0, int(_cx))
         self.cfg['y'] = max(0, int(self.win.winfo_y()))
         self.cfg['h'] = int(self.win.winfo_height())
         # 拖动只改位置：不把窗口宽度写回 cfg['w']。
