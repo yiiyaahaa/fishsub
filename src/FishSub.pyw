@@ -144,6 +144,25 @@ _POLICE_ZH = {}
 _POLICE_DB = [None]
 
 
+_TS_KEYS = ('updatedat', 'updated_at', 'ts', 'time', 'stamp', 'lastseen',
+            'firstseen', 'startedat', 'changedat')
+
+def _police_clean(v):
+    """递归剔掉时间戳字段：同一份内容隔几分钟再推一次，指纹要一样。"""
+    if isinstance(v, dict):
+        return {k: _police_clean(x) for k, x in v.items()
+                if str(k).lower() not in _TS_KEYS}
+    if isinstance(v, list):
+        return [_police_clean(x) for x in v]
+    return v
+
+def _police_sig(v):
+    """字段内容指纹（dict 或 list 都支持）。"""
+    if v in (None, '', [], {}):
+        return ''
+    return json.dumps(_police_clean(v), sort_keys=True, ensure_ascii=False)
+
+
 def police_zh(aid):
     """警用音效自带中文台词表（audio_id -> zh），比等引擎翻译快也准。"""
     aid = (aid or '').strip()
@@ -2343,16 +2362,18 @@ class App:
             same = False
         if not same:
             hud.set_lines(lines, now + keep)
-            self._police_ui_ts = now          # 内容变了才算"有新情报"
-            self._police_stamp = now          # 也是「最后一次情报」的时钟，供 30 秒重置用
+            self._police_ui_ts = now          # 面板一变就算新推送，重新计时 60 秒
+            self._police_stamp = now
         else:
             # 内容没变：只续显示，不续"情报时间"。
             # 照上游 Veyra 的做法——整卡 30 秒没有新情报就退场，
             # 退场只收起显示，不动后端状态。
-            if now - float(getattr(self, '_police_ui_ts', now)) > 30.0:
+            left = 60.0 - (now - float(getattr(self, '_police_ui_ts', now)))
+            if left <= 0:
                 hud.hide()
                 return
-            hud.until = now + keep
+            # 内容没变：活到「最后一次情报 + 60 秒」
+            hud.until = now + min(keep, left)
 
     def update_station(self, item):
         """电台名单独一条。念白/台标走电台库 audio_id，是第一手证据；
@@ -2495,6 +2516,13 @@ class App:
                                         _merged.pop(_fk, None)
                                 except Exception:
                                     pass
+                    _stale = getattr(self, '_police_stale', None) or {}
+                    if _stale and time.monotonic() - float(getattr(self, '_police_stale_at', 0.0) or 0.0) < 600.0:
+                        for _sk, _sig in list(_stale.items()):
+                            _sv = _merged.get(_sk)
+                            if _sv is not None and _police_sig(_sv) == _sig:
+                                _merged.pop(_sk, None)
+                                log('police stale dropped', _sk)
                     self._police_status = _merged or None
                     self._police_stamp = time.monotonic()
                     # 死了 / 被逮捕 / 追捕解除：引擎没给"清空"事件时自己清，
@@ -2585,6 +2613,31 @@ class App:
                 self.last_restart = time.monotonic()
                 log('restart engine')
                 self.engine.start(self.auto_device())
+        # 60 秒没有任何新情报 → 整场清掉（状态/缓存/台词/面板一起走）。
+        try:
+            _ui = float(getattr(self, '_police_ui_ts', 0.0) or 0.0)
+            if _ui and getattr(self, '_police_status', None) and time.monotonic() - _ui > 60.0:
+                log('police case expired', '%.1fs' % (time.monotonic() - _ui))
+                # 先留一份快照再清：指纹要从「这一场的内容」取，
+                # 清完再取就只剩空了
+                _old_status = getattr(self, '_police_status', None) or {}
+                self._police_stale = {}
+                self._police_stale_at = time.monotonic()
+                for _sk in ('appearance', 'appearances', 'threat', 'location', 'clothing', 'mobility',
+                            'deployments', 'units', 'unitStates', 'phases', 'stage', 'search', 'suspects'):
+                    _sv = _old_status.get(_sk) if isinstance(_old_status, dict) else None
+                    if _sv not in (None, '', [], {}):
+                        self._police_stale[_sk] = _police_sig(_sv)
+                self._police_status = None
+                self._police_say = ('', 0.0)
+                self._police_keep = {}
+                self._police_report = ''
+                self._police_ui_ts = 0.0
+                _hud = self.bars.get('policehud')
+                if _hud is not None:
+                    _hud.hide()
+        except Exception as exc:
+            log('police expire failed', repr(exc))
         for bar in self.bars.values():
             bar.tick()
 
