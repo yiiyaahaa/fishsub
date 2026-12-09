@@ -39,6 +39,13 @@
 
 ## 更新记录
 
+### v1.6.2
+
+- **手动装的上游警情包终于认了**：从 `Veyra-LocalizationPlus` 自己下的 `LocalizationPlus-Database-Police-*.zip`，解压进去以后面板一直显示 ✗、点【下载】还要重下 2 GB。原因是 `_packs.py` 只读 `GameSub\resources.json`，而上游包只在 `GameSub\.distribution\resources.json` 里带清单，读不到就直接报错、四个包一起判成缺失。现在读不到根目录那份就借 `.distribution` 的用，并且会立刻判成「✗ 待展开」，点一下就地展开，不重下。
+- **解压成 `GameSub\GameSub` 也能认**：多套一层目录时自动把内层内容提到 `GameSub` 根上（顺手删掉空壳），不用再手动挪。
+- **`.distribution` 在就一定就地展开**：`_packs.py` 万一超时或报错，启动器也会先看 `GameSub\.distribution` 有没有这个包，有就展开而不是重新下载。
+- 展开完成后 `GameSub\police\` 里应该是 `unified.tracks.sqlite`、`unified.subtitles.zh-Hans.sqlite`、`police-metadata.sqlite`、`unified.postings.packed.npy` 这些真文件；只剩一个 `.distribution` 目录就是还没展开。
+
 ### v1.6.1
 
 - **字幕条不再横向伸缩**：`layout()` 之前把「当前这句文字有多宽」算进了整条宽度，换一句更长的对白整条就跟着变宽；居中 / 右对齐的条两边一起动，看着就是「一会儿左一会儿右」，进出设置时又会因为示例文字和真实文字不同而变长变短。现在宽度只由配置 / 设计宽决定，文字装不下就缩这一句的字号（最低 10px），条本身不动。

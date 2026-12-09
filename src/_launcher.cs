@@ -8,7 +8,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: System.Reflection.AssemblyFileVersion("1.6.1")]
+[assembly: System.Reflection.AssemblyFileVersion("1.6.2")]
 
 class FishSubLauncher : Form
 {
@@ -76,7 +76,7 @@ class FishSubLauncher : Form
             python = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
                   + @"\Programs\Python\Python312\python.exe";
 
-        Text = "FishSub 启动器 v1.6.1";
+        Text = "FishSub 启动器 v1.6.2";
         AutoScaleMode = AutoScaleMode.None;   // 坐标我们自己按 K 乘，不让 WinForms 再算一遍
         try
         {
@@ -394,6 +394,20 @@ class FishSubLauncher : Form
         PaintPacks();
     }
 
+    // 便携形态在不在：.distribution 下有对应子目录且非空，就说明「包已经在本地、只差展开」。
+    // _packs.py 万一挂掉/超时，靠这一条也不会把已经解压进来的包当成缺、再去下 2 GB。
+    bool HasDistribution(string barKey)
+    {
+        string prefix = barKey == "policehud" ? "police" : (barKey == "npc" ? "npc" : null);
+        if (prefix == null) return false;
+        string d = System.IO.Path.Combine(here, "GameSub", ".distribution", prefix);
+        try
+        {
+            return System.IO.Directory.Exists(d) && System.IO.Directory.GetFileSystemEntries(d).Length > 0;
+        }
+        catch { return false; }
+    }
+
     bool PackOk(string k)
     {
         string st;
@@ -440,7 +454,8 @@ class FishSubLauncher : Form
         if (packBusy) return;
         // 包已经解压进来了、只差展开（.distribution 还在）→ 别重下 2 GB，就地展开。
         string st;
-        if (packs.TryGetValue(PACK_KEYS[i], out st) && st == "needs-prepare")
+        if ((packs.TryGetValue(PACK_KEYS[i], out st) && st == "needs-prepare")
+            || HasDistribution(PACK_KEYS[i]))
         {
             packBusy = true;
             System.Threading.Tasks.Task.Run(delegate

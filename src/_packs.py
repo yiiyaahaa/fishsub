@@ -3,6 +3,7 @@
 用法: python _packs.py      输出 radio=ok / music=missing 这样的行"""
 import io
 import json
+import shutil
 import os
 import sys
 
@@ -35,11 +36,52 @@ def _has_distribution(rid):
     d = os.path.join(GS, '.distribution', prefix)
     return os.path.isdir(d) and any(os.scandir(d))
 
+def _flatten():
+    """有人把上游包解成了 GameSub\\GameSub\\...，多一层就什么都不认。
+    这里把内层内容提到 GameSub 根上，再整个删掉空壳。"""
+    inner = os.path.join(GS, 'GameSub')
+    if not os.path.isdir(inner):
+        return
+    if not (os.path.exists(os.path.join(inner, 'prepare-needed.txt'))
+            or os.path.isdir(os.path.join(inner, '.distribution'))):
+        return
+    for name in os.listdir(inner):
+        src = os.path.join(inner, name)
+        dst = os.path.join(GS, name)
+        if os.path.isdir(src) and os.path.isdir(dst):
+            for dirpath, _dirs, files in os.walk(src):
+                rel = os.path.relpath(dirpath, src)
+                target = os.path.normpath(os.path.join(dst, rel))
+                if not os.path.isdir(target):
+                    os.makedirs(target)
+                for fn in files:
+                    s2 = os.path.join(dirpath, fn)
+                    if not os.path.exists(os.path.join(target, fn)):
+                        shutil.move(s2, os.path.join(target, fn))
+        elif os.path.isdir(src):
+            shutil.move(src, dst)
+        elif not os.path.exists(dst):
+            shutil.move(src, dst)
+    shutil.rmtree(inner, ignore_errors=True)
+
+
+def _load_conf():
+    """上游便携包只在 .distribution 里带一份 resources.json。
+    手动解压的人根目录没有这份，借 .distribution 的用，别当成「包坏了」。"""
+    for p in (os.path.join(GS, 'resources.json'),
+              os.path.join(GS, '.distribution', 'resources.json')):
+        try:
+            return json.load(io.open(p, encoding='utf-8'))
+        except Exception:                          # noqa: BLE001
+            continue
+    return None
+
+
 def main():
-    try:
-        conf = json.load(io.open(os.path.join(GS, 'resources.json'), encoding='utf-8'))
-    except Exception as exc:                       # noqa: BLE001
-        sys.stdout.write('error=%s\n' % exc)
+    _flatten()
+    conf = _load_conf()
+    if conf is None:
+        sys.stdout.write('error=GameSub/resources.json 与 .distribution/resources.json 都读不到\n')
         return 1
     out = []
     oks = {}
