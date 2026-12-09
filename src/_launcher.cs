@@ -65,21 +65,16 @@ class FishSubLauncher : Form
     {
         trayOnly = startInTray;
         here = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
-        pyw = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
-              + @"\Programs\Python\Python312\pythonw.exe";
-        // 系统没装 Python 就用包里自带的那份（runtime 目录随包发）
+        // 优先用包里自带的 runtime：玩家自己装的 Python 常常缺 numpy / tkinter，
+        // 用它启动会在 import 阶段直接崩，连 fishsub.log 都来不及建。
+        pyw = Path.Combine(here, @"runtime\pythonw.exe");
         if (!File.Exists(pyw))
-        {
-            string rp = Path.Combine(here, @"runtime\pythonw.exe");
-            if (File.Exists(rp)) pyw = rp;
-        }
-        python = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
-              + @"\Programs\Python\Python312\python.exe";
+            pyw = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+                  + @"\Programs\Python\Python312\pythonw.exe";
+        python = Path.Combine(here, @"runtime\python.exe");
         if (!File.Exists(python))
-        {
-            string rp = Path.Combine(here, @"runtime\python.exe");
-            if (File.Exists(rp)) python = rp;
-        }
+            python = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+                  + @"\Programs\Python\Python312\python.exe";
 
         Text = "FishSub 启动器 v1.6.1";
         AutoScaleMode = AutoScaleMode.None;   // 坐标我们自己按 K 乘，不让 WinForms 再算一遍
@@ -998,6 +993,43 @@ class FishSubLauncher : Form
         catch { }
     }
 
+
+    // 用带控制台的 python.exe 复跑一次，把 stderr 留在 fishsub.err.log。
+    // 玩家报「没起来、又找不到日志」时，这一份才是能看的。
+    string Probe(string args)
+    {
+        string exe = python;
+        if (exe == null || !File.Exists(exe)) return "no python.exe at " + exe;
+        string text = "";
+        try
+        {
+            var psi = new ProcessStartInfo(exe, args)
+            {
+                WorkingDirectory = here,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardError = true,
+                RedirectStandardOutput = true
+            };
+            using (var p = Process.Start(psi))
+            {
+                string err = p.StandardError.ReadToEnd();
+                string o = p.StandardOutput.ReadToEnd();
+                bool exited = p.WaitForExit(9000);
+                text = "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] " + exe + " " + args + Environment.NewLine
+                       + "exited=" + exited + " code=" + (exited ? p.ExitCode.ToString() : "n/a") + Environment.NewLine
+                       + (err.Length > 0 ? err.Trim() + Environment.NewLine : "")
+                       + (o.Length > 0 ? o.Trim() + Environment.NewLine : "");
+                if (!exited) { try { p.Kill(); } catch { } }
+            }
+        }
+        catch (Exception ex)
+        {
+            text = "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] probe failed: " + ex.Message + Environment.NewLine;
+        }
+        try { File.AppendAllText(Path.Combine(here, "fishsub.err.log"), text); } catch { }
+        return text;
+    }
     void StopAll(bool report, string hint)
     {
         if (hint != null) Status(hint, Color.FromArgb(255, 204, 102));
@@ -1059,6 +1091,17 @@ class FishSubLauncher : Form
                         UseShellExecute = false,
                         CreateNoWindow = true
                     };
+                    // 从别人的启动脚本（例如 LARP 的 .cmd）里被拉起时，
+                    // 环境里可能带着别处设置的 PYTHONHOME / PYTHONPATH，
+                    // 会把自带 runtime 指到错误的库目录，导致 pythonw 秒退、
+                    // 连 fishsub.log 都建不出来。这三个变量一律清掉。
+                    try
+                    {
+                        psi.EnvironmentVariables.Remove("PYTHONHOME");
+                        psi.EnvironmentVariables.Remove("PYTHONPATH");
+                        psi.EnvironmentVariables.Remove("PYTHONSTARTUP");
+                    }
+                    catch { }
                     using (var p = Process.Start(psi)) { }
                     Log("spawn " + args);
                 }
@@ -1082,7 +1125,12 @@ class FishSubLauncher : Form
                 {
                     busy = false;
                     if (up) Tick();
-                    else Status("没起来 · 看 fishsub.log", Color.FromArgb(255, 120, 120));
+                    else
+                    {
+                        string diag = Probe(args);
+                        Status("没起来 · 已写 fishsub.err.log", Color.FromArgb(255, 120, 120));
+                        Log("probe " + diag.Replace(Environment.NewLine, " | "));
+                    }
                 });
             }
             catch (Exception ex)
