@@ -8,7 +8,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: System.Reflection.AssemblyFileVersion("1.6.2")]
+[assembly: System.Reflection.AssemblyFileVersion("1.6.3")]
 
 class FishSubLauncher : Form
 {
@@ -39,6 +39,7 @@ class FishSubLauncher : Form
     Label[] packLb = new Label[4];
     Button[] packDl = new Button[4];
     bool packBusy;
+    Button btnUnzip;                    // 「GameSub 里有 zip」时出现的那个一键解压按钮
     int zipLogLeft = 12;
     int packIdx = -1;
 
@@ -76,7 +77,7 @@ class FishSubLauncher : Form
             python = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
                   + @"\Programs\Python\Python312\python.exe";
 
-        Text = "FishSub 启动器 v1.6.2";
+        Text = "FishSub 启动器 v1.6.3";
         AutoScaleMode = AutoScaleMode.None;   // 坐标我们自己按 K 乘，不让 WinForms 再算一遍
         try
         {
@@ -226,6 +227,9 @@ class FishSubLauncher : Form
         }
 
 
+        // 用户把 zip 拖进 GameSub 之后切回面板，一眼就该看见「一键解压」
+        Activated += delegate { RefreshZipButton(); };
+
         Shown += delegate
         {
             if (trayOnly)
@@ -270,9 +274,12 @@ class FishSubLauncher : Form
         var bGta = Btn("▶  启动 GTA", 344, 396, true, 104, delegate { LaunchGta(); });
         bGta.Height = S(26); bGta.Font = new Font("Microsoft YaHei UI", 8.5f);
 
-        Btn("⛶  编辑布局 (Ctrl+F1)", 24, 440, true, 372, delegate { FullscreenConfig(); });
+        Btn("⛶  编辑布局 (Ctrl+F1)", 24, 440, true, 236, delegate { FullscreenConfig(); });
+        btnUnzip = Btn("📦  一键解压", 272, 440, false, 124, delegate { UnzipAll(); });
+        btnUnzip.Visible = false;
+        btnUnzip.Font = new Font("Microsoft YaHei UI", 9f);
 
-        Add(24, 494, "布局：Ctrl+F1 拖动 / 滚轮缩放，Esc 存盘", 8f, false, Color.FromArgb(95, 107, 120));
+        Add(24, 494, "资源包 zip 丢进 GameSub 文件夹 → 点「一键解压」", 8f, false, Color.FromArgb(95, 107, 120));
         Add(24, 514, "Ctrl+F1 布局 / Ctrl+F2 启动器", 8f, false, Color.FromArgb(95, 107, 120));
 
         lbRepo = Add(24, 536, "资源包仓库：github.com/liusihang/Veyra-LocalizationPlus/releases", 8f, false, Color.FromArgb(110, 160, 220));
@@ -323,7 +330,7 @@ class FishSubLauncher : Form
         // 自动跟随游戏：启动器自己在，就不需要 _watchdog.pyw 了，先把它收掉免得两边抢
         try { StopWatchdog(); } catch { }
         followTimer = new System.Windows.Forms.Timer { Interval = 3000 };
-        followTimer.Tick += delegate { FollowGame(); };
+        followTimer.Tick += delegate { FollowGame(); RefreshZipButton(); };
         followTimer.Start();
     }
 
@@ -392,6 +399,7 @@ class FishSubLauncher : Form
         }
         catch (Exception ex) { Log("packs failed " + ex.Message); }
         PaintPacks();
+        RefreshZipButton();
     }
 
     // 便携形态在不在：.distribution 下有对应子目录且非空，就说明「包已经在本地、只差展开」。
@@ -406,6 +414,81 @@ class FishSubLauncher : Form
             return System.IO.Directory.Exists(d) && System.IO.Directory.GetFileSystemEntries(d).Length > 0;
         }
         catch { return false; }
+    }
+
+    // GameSub 里放着的资源包 zip（用户从上游 releases 自己下的那种）。
+    // 启动器自己的 FishSub-vX.zip 不算，.part 之类的半成品也不算。
+    string[] FindZips()
+    {
+        try
+        {
+            string gs = System.IO.Path.Combine(here, "GameSub");
+            if (!System.IO.Directory.Exists(gs)) return new string[0];
+            var list = new System.Collections.Generic.List<string>();
+            foreach (var f in System.IO.Directory.GetFiles(gs, "*.zip"))
+            {
+                string n = System.IO.Path.GetFileName(f).ToLowerInvariant();
+                if (n.StartsWith("fishsub")) continue;
+                if (n.IndexOf(".part") >= 0) continue;
+                list.Add(f);
+            }
+            list.Sort(StringComparer.OrdinalIgnoreCase);
+            return list.ToArray();
+        }
+        catch { return new string[0]; }
+    }
+
+    void RefreshZipButton()
+    {
+        if (btnUnzip == null) return;
+        int n = FindZips().Length;
+        btnUnzip.Text = "📦  一键解压 (" + n + ")";
+        btnUnzip.Visible = n > 0;
+    }
+
+    void UnzipAll()
+    {
+        if (packBusy) { Status("正在忙，等这次装完", Color.FromArgb(200, 190, 150)); return; }
+        var zips = FindZips();
+        if (zips.Length == 0) { CheckPacks(); return; }
+        packBusy = true;
+        btnUnzip.Enabled = false;
+        var th = new Thread(delegate ()
+        {
+            int ok = 0;
+            try
+            {
+                for (int i = 0; i < zips.Length; i++)
+                {
+                    string z = zips[i];
+                    string nm = System.IO.Path.GetFileName(z);
+                    int idx = i + 1, total = zips.Length;
+                    BeginInvoke((Action)delegate { Status("解压 " + nm + "（" + idx + "/" + total + "）…", Color.FromArgb(200, 190, 150)); });
+                    Log("unzip start " + nm);
+                    InstallZip(z);
+                    try { System.IO.File.Delete(z); } catch (Exception de) { Log("zip delete failed " + de.Message); }
+                    ok++;
+                    Log("unzip done " + nm);
+                }
+                BeginInvoke((Action)delegate { Status("正在展开字幕数据（首次 1~3 分钟，别关窗口）…", Color.FromArgb(200, 190, 150)); });
+                RunPrepare();
+                int cnt = ok;
+                BeginInvoke((Action)delegate { Status("已解压 " + cnt + " 个包 · 资源就绪", Color.FromArgb(120, 190, 140)); });
+            }
+            catch (Exception e)
+            {
+                Log("unzip fail: " + e);
+                string m = e.Message;
+                BeginInvoke((Action)delegate { Status("解压失败：" + m, Color.FromArgb(240, 150, 150)); });
+            }
+            finally
+            {
+                packBusy = false;
+                BeginInvoke((Action)delegate { btnUnzip.Enabled = true; CheckPacks(); });
+            }
+        });
+        th.IsBackground = true;
+        th.Start();
     }
 
     bool PackOk(string k)

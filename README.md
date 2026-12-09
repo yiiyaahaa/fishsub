@@ -39,6 +39,13 @@
 
 ## 更新记录
 
+### v1.6.3
+
+- **资源包 zip 丢进 `GameSub` 就能装**：不用自己解压、不用管目录层级。启动器每 3 秒扫一次 `GameSub` 下有没有 `.zip`，有就冒出「📦 一键解压 (N)」按钮；点一下按顺序解压（提示会合并就说明是同一个包）、解完自动展开、删掉 zip，面板上的 `✓` 立刻变绿。Police 这种 2 GB 的包实测：解压 10 秒、展开 40 秒。
+- **只管 `GameSub` 里的包**：启动器目录里放着的 `FishSub-vX-win64.zip` 不会被当成资源包误吃。
+- **切回窗口就刷新**：拖完 zip 切回启动器，按钮马上出来，不用重启。
+- 发布包里的 `GameSub` 只留 `resources.json` 与 `resources.available.json`，不带任何资源本体。
+
 ### v1.6.2
 
 - **手动装的上游警情包终于认了**：从 `Veyra-LocalizationPlus` 自己下的 `LocalizationPlus-Database-Police-*.zip`，解压进去以后面板一直显示 ✗、点【下载】还要重下 2 GB。原因是 `_packs.py` 只读 `GameSub\resources.json`，而上游包只在 `GameSub\.distribution\resources.json` 里带清单，读不到就直接报错、四个包一起判成缺失。现在读不到根目录那份就借 `.distribution` 的用，并且会立刻判成「✗ 待展开」，点一下就地展开，不重下。
