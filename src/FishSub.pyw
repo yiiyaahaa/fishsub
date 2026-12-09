@@ -1328,8 +1328,10 @@ class Bar:
             # 墨迹重心会往左偏半个字宽——盒子整体往右挪半格把它补回来
             _tx = (text or '').rstrip()
             # 左对齐的条没有「标点墨迹偏左」问题，补偿反而会把整行顶出半格
+            # 墨迹偏左补偿只给右对齐的歌词：居中条（电台/路人/警情）整行右移半格，
+            # 上面的标签行没有标点、不补偿，两句一换就看着「电台」跟字幕错开半格。
             _pull = (int(px * 0.5)
-                     if (self.align_code() != 'w' and _tx and _tx[-1] in '。，、！？；：'
+                     if (self.align_code() == 'e' and _tx and _tx[-1] in '。，、！？；：'
                          and any('\u4e00' <= ch <= '\u9fff' for ch in _tx))
                      else 0)
             lb.place(x=_pull, y=y, width=self.w - _pull, height=g)
@@ -1413,7 +1415,9 @@ class Bar:
         _vx, _vy, sw, _vh = vrect()
         _a = self.align_code()
         _ox = int(self.cfg.get('x', x))
-        # 实际这句比设计宽还长时，右边界要跟着放宽，否则 bx 会算成负数被夹到左边
+        # 设计宽：居中 / 左对齐一律以它为基准。句子再长也不能把整条往右拖
+        _full0 = full
+        # 只有右对齐要放宽右边界，否则 bx 会算成负数被夹到左边
         full = max(full, need)
         if _a == 'e':
             # 右缘固定在配置整条的右边界（= cfg x + full），与窗口是否收紧无关
@@ -1421,7 +1425,8 @@ class Bar:
         elif _a == 'w':
             bx = _ox
         else:
-            bx = _ox + full // 2 - need // 2
+            # 居中：中心钉死在「设计整条」的中点，与这一句多长无关
+            bx = _ox + _full0 // 2 - need // 2
         bx = max(_vx, min(bx, max(_vx, _vx + sw - need)))
         # cfg['x'] 永远是「整条设计宽度的左边界」；这里只算画在哪，不回写。
         # 高度按实际画了多少行算：折行不会再把最后一句挤掉

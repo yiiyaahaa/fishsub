@@ -8,7 +8,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: System.Reflection.AssemblyFileVersion("1.6.3")]
+[assembly: System.Reflection.AssemblyFileVersion("1.6.5")]
 
 class FishSubLauncher : Form
 {
@@ -77,7 +77,7 @@ class FishSubLauncher : Form
             python = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
                   + @"\Programs\Python\Python312\python.exe";
 
-        Text = "FishSub 启动器 v1.6.3";
+        Text = "FishSub 启动器 v1.6.5";
         AutoScaleMode = AutoScaleMode.None;   // 坐标我们自己按 K 乘，不让 WinForms 再算一遍
         try
         {
