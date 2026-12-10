@@ -5,12 +5,12 @@ import sys
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SKIP_DIRS = {'__pycache__', '.prepare-', '_incoming'}
-SKIP_NAMES = {'stop.flag', 'config.json', 'fishsub.log', 'launcher.log'}
-SKIP_EXT = ('.pyc', '.log')
+SKIP_DIRS = {'__pycache__', '.prepare-', '_incoming', 'libs_224', 'gamesub_224'}
+SKIP_NAMES = {'stop.flag', 'config.json', 'fishsub.log', 'launcher.log', 'engine.err', 'pack_zip.py'}
+SKIP_EXT = ('.pyc', '.log', '.tmp')
 # 别用 '_rel' 这种宽前缀：scipy/stats/_relative_risk.py 会被一起排掉，
 # 引擎每次启动都 ModuleNotFoundError，字幕进程就变成「反复重启」。
-SKIP_PREFIX = ('.bak', '_release_body', '_relnotes', '_rel_tmp')
+SKIP_PREFIX = ('.bak', '_release_body', '_relnotes', '_rel_tmp', 'libs_', 'gamesub_')
 DB_EXT = ('.sqlite', '.sqlite3', '.db', '.index.json', '.npy', '.bin', '.zst', '.zlib')
 
 
@@ -29,7 +29,7 @@ def wanted(path, name):
 
 
 def main():
-    out = sys.argv[1] if len(sys.argv) > 1 else 'FishSub-v1.6-win64.zip'
+    out = sys.argv[1] if len(sys.argv) > 1 else 'FishSub-v1.7.4-win64.zip'
     tmp = out + '.tmp'
     n = 0
     with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
