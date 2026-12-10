@@ -4,7 +4,7 @@ GTA6（Veyra 本地化版）中文字幕工具：
 电台对白 / 歌词 / 路人闲聊 / 警情通报 / 电台名，五类字幕实时显示在游戏画面上。
 不装模组、不动游戏文件、不改存档，只靠系统回环录音识别，不影响联机。
 
-当前版本：v1.7.1
+当前版本：v1.7.4
 
 ------------------------------------------------
 一、开始之前
@@ -29,7 +29,17 @@ GTA6（Veyra 本地化版）中文字幕工具：
 ------------------------------------------------
 三、装资源包（歌词 / 电台 / 路人 / 警情）
 ------------------------------------------------
-四条字幕各对应一个库，加起来约 2.7 GB，不随程序发布，要单独装。
+四条字幕各对应一个库，全新装约 6 GB 硬盘，不随程序发布，要单独装。
+
+我们自己也拆了四份（2026-12-10 起，跟上游同结构）：
+
+    LocalizationPlus-Database-Radio-2026.12.8.zip     电台，约 35 MB
+    LocalizationPlus-Database-Music-2026.12.8.zip     歌词，约 49 MB
+    LocalizationPlus-Database-NPC-2026.12.8.zip       路人，约 80 MB
+    LocalizationPlus-Database-Police-2026.12.8.zip    警情，约 3.2 GB
+
+这四份里**警情包是成品形态**（解压即用，不用再展开）；
+上游那份 2.0 GB 的警情包是压缩形态，还要多一步展开。两种都能用，按需选。
 
 【最省事的装法】
 把上游下的 zip 直接丢进 GameSub 文件夹（不用解压），回到启动器：
@@ -39,16 +49,16 @@ GTA6（Veyra 本地化版）中文字幕工具：
 
 上游的包里四个文件名长这样（年份和日期会变，认名字前半段就行）：
 
-    LocalizationPlus-Database-Police-2026.12.7.zip    警情，约 2.0 GB
-    LocalizationPlus-Database-NPC-2026.12.7.zip       路人，约 170 MB
-    LocalizationPlus-Database-Music-2026.12.7.zip     歌词，约 70 MB
-    LocalizationPlus-Database-Radio-2026.12.7.zip     电台，约 60 MB
+    LocalizationPlus-Database-Police-*.zip             警情，约 2.0 GB（压缩形态）
+    LocalizationPlus-Database-NPC-*.zip                路人，约 170 MB
+    LocalizationPlus-Database-Music-*.zip              歌词，约 70 MB
+    LocalizationPlus-Database-Radio-*.zip              电台，约 60 MB
 
 丢进 GameSub 的根目录（别放进 radio\ 或 police\ 里）。
 启动器扫的是「GameSub 下所有 .zip」，名字不用改、也不用重命名；
 唯一会跳过的是你自己的 FishSub-vX-win64.zip，别把它丢进去。
 
-警情包（Police，2 GB）会多一步「展开」：解压 10 秒、展开 40 秒左右，
+上游的警情包（Police，2 GB）会多一步「展开」：解压 10 秒、展开 40 秒左右，
 状态栏有进度，期间别关窗口。
 
 【用启动器自己下】
@@ -171,6 +181,6 @@ GTA6（Veyra 本地化版）中文字幕工具：
 九、出处
 ------------------------------------------------
 本工具：github.com/yiiyaahaa/fishsub
-识别引擎：来自 Veyra 2.2.4（GameSub 引擎，GPLv3，见 LICENSE）
+识别引擎：来自 Veyra 2.2.5.2（GameSub 引擎，见 LICENSE / NOTICE）
 字幕数据库：Veyra-LocalizationPlus
 
