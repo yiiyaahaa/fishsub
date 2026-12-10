@@ -42,7 +42,9 @@ class FishSubLauncher : Form
     bool packBusy;
     bool unzipDone;      // 刚解压完：按钮留成「✓ 解压完成」，直到又出现新 zip
     DateTime statusHoldAt = DateTime.MinValue;   // 这条状态是「流程在说话」，定时器别抢
-    Button btnUnzip;                    // 「GameSub 里有 zip」时出现的那个一键解压按钮
+    Button btnUnzip;
+    string btnUnzipMode = "unzip";
+    bool btnMiss, btnNeedPrepare;    // unzip=有 zip 待解压 / download=缺资源要下整包 / prepare=只差展开
     int zipLogLeft = 12;
     int packIdx = -1;
 
@@ -83,7 +85,7 @@ class FishSubLauncher : Form
             python = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
                   + @"\Programs\Python\Python312\python.exe";
 
-        Text = "FishSub 启动器 v1.7.6";
+        Text = "FishSub 启动器 v1.7.7";
         AutoScaleMode = AutoScaleMode.None;   // 坐标我们自己按 K 乘，不让 WinForms 再算一遍
         try
         {
@@ -262,17 +264,13 @@ class FishSubLauncher : Form
         lbFollow.Cursor = Cursors.Hand;
         lbFollow.Click += delegate { autoFollow = !autoFollow; PaintFollow(); SaveConf(); };
 
-        Add(24, 344, "资源", 9f, false, Color.FromArgb(154, 167, 182));
         for (int i = 0; i < 4; i++)
         {
             int idx = i;
-            packLb[i] = Add(52 + i * 100, 344, PACK_NAMES[i] + " …", 9f, false, Color.FromArgb(154, 167, 182));
+            packLb[i] = Add(24 + i * 84, 344, PACK_NAMES[i] + " …", 8.5f, false, Color.FromArgb(154, 167, 182));
             packLb[i].AutoSize = true;
             // 「警情 ✗」比「警情」宽一个字符，按钮要再往右让一格，否则会被标签压住
-            packDl[i] = Btn("下载", 52 + i * 100 + 62, 341, false, 38, delegate { DownloadPack(idx); });
-            packDl[i].Height = S(22);
-            packDl[i].Font = new Font("Microsoft YaHei UI", 8f);
-            packDl[i].Visible = false;
+            packDl[i] = null;      // 上游 2026-12 起四库并成一个整包，四个下载按钮并成一个
         }
 
         Add(24, 374, "GTA 启动程序（exe / bat / cmd / lnk）", 9f, false, Color.FromArgb(160, 172, 186));
@@ -292,11 +290,11 @@ class FishSubLauncher : Form
         bGta.Height = S(26); bGta.Font = new Font("Microsoft YaHei UI", 8.5f);
 
         Btn("⛶  编辑布局 (Ctrl+F1)", 24, 440, true, 236, delegate { FullscreenConfig(); });
-        btnUnzip = Btn("📦  一键解压", 272, 440, false, 124, delegate { UnzipAll(); });
+        btnUnzip = Btn("📦  一键解压", 272, 440, false, 124, delegate { BtnUnzipClick(); });
         btnUnzip.Visible = false;
         btnUnzip.Font = new Font("Microsoft YaHei UI", 9f);
 
-        Add(24, 494, "资源包 zip 丢进 GameSub → 点「一键解压」；显示 ✗ 的点右侧【展开】", 8f, false, Color.FromArgb(95, 107, 120));
+        Add(24, 494, "资源包 zip 丢进 GameSub → 点「一键解压」；缺资源就点【下载资源包】", 8f, false, Color.FromArgb(95, 107, 120));
         Add(24, 514, "Ctrl+F1 布局 / Ctrl+F2 启动器", 8f, false, Color.FromArgb(95, 107, 120));
 
         lbRepo = Add(24, 536, "资源包仓库：github.com/liusihang/Veyra-LocalizationPlus/releases", 8f, false, Color.FromArgb(110, 160, 220));
@@ -442,9 +440,14 @@ class FishSubLauncher : Form
             string gs = System.IO.Path.Combine(here, "GameSub");
             if (!System.IO.Directory.Exists(gs)) return new string[0];
             var list = new System.Collections.Generic.List<string>();
-            foreach (var f in System.IO.Directory.GetFiles(gs, "*.zip"))
+            foreach (var f in System.IO.Directory.GetFiles(gs))
             {
                 string n = System.IO.Path.GetFileName(f).ToLowerInvariant();
+                // 上游 2026-12 起把四库打成一个 2.2 GB 的分卷包（xxx.zip.001/.002），
+                // 只收 .001，后面的分片靠 MergeSplit 顺序拼起来。
+                bool split = n.EndsWith(".zip.001");
+                bool plain = n.EndsWith(".zip") && !n.EndsWith(".merged.zip");
+                if (!split && !plain) continue;
                 if (n.StartsWith("fishsub")) continue;
                 if (n.IndexOf(".part") >= 0) continue;
                 list.Add(f);
@@ -472,7 +475,23 @@ class FishSubLauncher : Form
         }
         // 刚解压完：按钮留成结果，不要一闪就消失
         if (unzipDone) { btnUnzip.Visible = true; return; }
+        // 一个按包现在只有一个整包：缺任何一条都把「一键解压」改成「下载资源包」
+        if (btnMiss || btnNeedPrepare)
+        {
+            btnUnzipMode = btnNeedPrepare ? "prepare" : "download";
+            btnUnzip.Enabled = true;
+            btnUnzip.Text = btnNeedPrepare ? "⤢  展开字幕数据" : "⬇  下载资源包";
+            btnUnzip.Visible = true;
+            return;
+        }
+        btnUnzipMode = "unzip";
         btnUnzip.Visible = false;
+    }
+
+    void BtnUnzipClick()
+    {
+        if (btnUnzipMode == "download" || btnUnzipMode == "prepare") DownloadAll();
+        else UnzipAll();
     }
 
     void UnzipAll()
@@ -563,6 +582,13 @@ class FishSubLauncher : Form
         t.Start();
     }
 
+    // 四个分按钮已经并成一个，这里给残留的老调用兜个底（packDl[i] 是 null）
+    void SafeDlText(int i, string t)
+    {
+        if (i < 0 || i >= packDl.Length) return;
+        if (packDl[i] != null) packDl[i].Text = t;
+    }
+
     bool PackOk(string k)
     {
         string st;
@@ -581,12 +607,18 @@ class FishSubLauncher : Form
                 packLb[i].Text = PACK_NAMES[i] + (ok ? " ✓" : " ✗");
                 packLb[i].ForeColor = ok ? Color.FromArgb(120, 190, 140) : Color.FromArgb(240, 150, 150);
             }
-            if (packDl[i] != null)
-            {
-                packDl[i].Visible = !ok;
-                if (!ok) packDl[i].Text = (st == "needs-prepare") ? "展开" : "下载";
-            }
         }
+        // 一个总按钮：任一包缺就出现；缺的是「待展开」形态就写「展开」
+        bool anyMissing = false, anyPrepare = false;
+        for (int i = 0; i < PACK_KEYS.Length; i++)
+        {
+            string st2;
+            packs.TryGetValue(PACK_KEYS[i], out st2);
+            if (st2 == "ok") continue;
+            anyMissing = true;
+            if (st2 == "needs-prepare") anyPrepare = true;
+        }
+        btnMiss = anyMissing; btnNeedPrepare = anyPrepare;
         // 缺包的那一条直接禁用，点了也开不出来
         for (int i = 0; i < chkOn.Length; i++)
         {
@@ -634,7 +666,7 @@ class FishSubLauncher : Form
             || HasDistribution(PACK_KEYS[i]))
         {
             packBusy = true;
-            packDl[i].Text = "展开中";
+            SafeDlText(i, "展开中");
             StatusHold("正在展开 " + PACK_NAMES[i] + " 的字幕数据（首次 1~3 分钟，别关窗口）…",
                    Color.FromArgb(200, 190, 150));
             System.Threading.Tasks.Task.Run(delegate
@@ -651,7 +683,7 @@ class FishSubLauncher : Form
                 finally
                 {
                     packBusy = false;
-                    BeginInvoke((Action)delegate { packDl[i].Text = "下载"; CheckPacks(); });
+                    BeginInvoke((Action)delegate { SafeDlText(i, "下载"); CheckPacks(); });
                 }
             });
             return;
@@ -659,8 +691,8 @@ class FishSubLauncher : Form
         packBusy = true;
         packIdx = i;
         string kw = PACK_ASSET[i];
-        packDl[i].ForeColor = Color.White;
-        packDl[i].Text = "0%";
+        if (packDl[i] != null) packDl[i].ForeColor = Color.White;
+        SafeDlText(i, "0%");
         Status("正在获取 " + PACK_NAMES[i] + " 的下载地址…", Color.FromArgb(200, 190, 150));
         System.Threading.Tasks.Task.Run(delegate
         {
@@ -682,8 +714,8 @@ class FishSubLauncher : Form
                     {
                         if (packDl[j] == null) continue;
                         string st2;
-                        packDl[j].Text = (packs.TryGetValue(PACK_KEYS[j], out st2) && st2 == "needs-prepare")
-                            ? "展开" : "下载";
+                        SafeDlText(j, (packs.TryGetValue(PACK_KEYS[j], out st2) && st2 == "needs-prepare")
+                            ? "展开" : "下载");
                     }
                     packIdx = -1;
                     CheckPacks();
@@ -711,25 +743,13 @@ class FishSubLauncher : Form
         return list.ToArray();
     }
 
-    void DoDownload(string kw)
+    // 把一个资产下到 dir，返回落盘路径。多镜像轮换、400 ms 刷一次状态。
+    string DownloadTo(string name, string url, string dir)
     {
-        string json;
-        using (var wc = new System.Net.WebClient())
-        {
-            wc.Headers.Add("User-Agent", "FishSub-Launcher");
-            json = wc.DownloadString(REL_API);
-        }
-        string name, url;
-        if (!FindAsset(json, kw, out name, out url))
-            throw new Exception("上游 release 里没找到含 " + kw + " 的 zip");
-
-        string dlDir = System.IO.Path.Combine(here, "GameSub", "_incoming");
-        System.IO.Directory.CreateDirectory(dlDir);
-        string zip = System.IO.Path.Combine(dlDir, name);
-
+        System.IO.Directory.CreateDirectory(dir);
+        string zip = System.IO.Path.Combine(dir, name);
         var handler = new System.Net.Http.HttpClientHandler();
-        handler.AllowAutoRedirect = true;      // 走系统代理设置（有就用、没有就直连）
-        bool got = false;
+        handler.AllowAutoRedirect = true;
         Exception lastErr = null;
         foreach (string cand in UrlVariants(url))
         {
@@ -737,7 +757,7 @@ class FishSubLauncher : Form
             {
                 using (var http = new System.Net.Http.HttpClient(handler))
                 {
-                    http.Timeout = TimeSpan.FromMinutes(30);
+                    http.Timeout = TimeSpan.FromMinutes(60);
                     using (var resp = http.GetAsync(cand, System.Net.Http.HttpCompletionOption.ResponseHeadersRead).Result)
                     {
                         resp.EnsureSuccessStatusCode();
@@ -759,23 +779,14 @@ class FishSubLauncher : Form
                                     string pct = total > 0
                                         ? (done * 100 / total).ToString() + "%  " + (done / 1048576) + "/" + (total / 1048576) + " MB"
                                         : (done / 1048576) + " MB";
-                                    string msg = "下载 " + name + "  " + pct;
-                                    int bi = packIdx;
-                                    string shortPct = total > 0 ? (done * 100 / total) + "%" : (done / 1048576) + "MB";
-                                    BeginInvoke((Action)delegate
-                                    {
-                                        Status(msg, Color.FromArgb(200, 190, 150));
-                                        if (bi >= 0 && bi < packDl.Length && packDl[bi] != null)
-                                            packDl[bi].Text = shortPct;
-                                    });
+                                    BeginInvoke((Action)delegate { Status("下载 " + name + "  " + pct, Color.FromArgb(200, 190, 150)); });
                                 }
                             }
                         }
                     }
                 }
                 Log("pack source: " + cand);
-                got = true;
-                break;
+                return zip;
             }
             catch (Exception ex)
             {
@@ -784,20 +795,115 @@ class FishSubLauncher : Form
                 try { if (System.IO.File.Exists(zip)) System.IO.File.Delete(zip); } catch { }
             }
         }
-        if (!got)
-            throw new Exception("所有下载地址都失败：" + (lastErr == null ? "unknown" : lastErr.Message));
+        throw new Exception("所有下载地址都失败：" + (lastErr == null ? "unknown" : lastErr.Message));
+    }
 
-        BeginInvoke((Action)delegate
+    // 单个包下载（老的四分包时代留下的入口；自动展开那条路还会走到这里）
+    void DoDownload(string kw)
+    {
+        string json;
+        using (var wc = new System.Net.WebClient())
         {
-            if (packIdx >= 0 && packIdx < packDl.Length && packDl[packIdx] != null)
-                packDl[packIdx].Text = "解压中";
-            Status("解压安装中…", Color.FromArgb(200, 190, 150));
-        });
+            wc.Headers.Add("User-Agent", "FishSub-Launcher");
+            json = wc.DownloadString(REL_API);
+        }
+        string name, url;
+        if (!FindAsset(json, kw, out name, out url))
+            throw new Exception("上游 release 里没找到含 " + kw + " 的 zip");
+        string gs = System.IO.Path.Combine(here, "GameSub");
+        string zip = DownloadTo(name, url, gs);
+        BeginInvoke((Action)delegate { Status("解压安装中…", Color.FromArgb(200, 190, 150)); });
         zipLogLeft = 12;
         InstallZip(zip);
         try { System.IO.File.Delete(zip); } catch { }
         RunPrepare();
         Log("pack installed: " + name);
+    }
+
+    // 拉上游 release，把整包（分卷 .zip.001/.002）或旧的四份分包全下到 GameSub
+    void DoDownloadAll()
+    {
+        string json;
+        using (var wc = new System.Net.WebClient())
+        {
+            wc.Headers.Add("User-Agent", "FishSub-Launcher");
+            json = wc.DownloadString(REL_API);
+        }
+        var items = new System.Collections.Generic.List<string[]>();
+        var rxSplit = new System.Text.RegularExpressions.Regex(
+            "\"name\"\\s*:\\s*\"([^\"]+\\.zip\\.\\d{3})\"[\\s\\S]*?\"browser_download_url\"\\s*:\\s*\"([^\"]+)\"",
+            System.Text.RegularExpressions.RegexOptions.Singleline);
+        foreach (System.Text.RegularExpressions.Match m in rxSplit.Matches(json))
+            items.Add(new string[] { m.Groups[1].Value, m.Groups[2].Value });
+        if (items.Count == 0)
+        {
+            foreach (string kw in PACK_ASSET)
+            {
+                string n, u;
+                if (FindAsset(json, kw, out n, out u)) items.Add(new string[] { n, u });
+            }
+        }
+        if (items.Count == 0) throw new Exception("上游 release 里没找到资源包");
+        string gs = System.IO.Path.Combine(here, "GameSub");
+        for (int i = 0; i < items.Count; i++)
+        {
+            string nm = items[i][0], u = items[i][1];
+            int idx = i + 1, total = items.Count;
+            BeginInvoke((Action)delegate
+            {
+                if (btnUnzip != null) btnUnzip.Text = "⬇  " + idx + "/" + total + " …";
+                Status("下载 " + nm + "（" + idx + "/" + total + "）…", Color.FromArgb(200, 190, 150));
+            });
+            DownloadTo(nm, u, gs);
+        }
+        Log("pack downloaded: " + items.Count + " file(s)");
+    }
+
+    // 一个总按钮：只差展开就跑 prepare，缺包就下（下完接着一键解压）
+    void DownloadAll()
+    {
+        if (packBusy) { Status("正在忙，等这次装完", Color.FromArgb(200, 190, 150)); return; }
+        string st;
+        bool needPrepare = packs.TryGetValue("police", out st) && st == "needs-prepare";
+        if (needPrepare && FindZips().Length == 0)
+        {
+            packBusy = true;
+            if (btnUnzip != null) { btnUnzip.Enabled = false; btnUnzip.Text = "⤢  展开中…"; }
+            Status("正在展开字幕数据（首次 1~3 分钟，别关窗口）…", Color.FromArgb(200, 190, 150));
+            System.Threading.Tasks.Task.Run(delegate
+            {
+                try { RunPrepare(); }
+                catch (Exception e) { Log("prepare fail: " + e); BeginInvoke((Action)delegate { Status("展开失败：" + e.Message, Color.FromArgb(240, 150, 150)); }); }
+                finally
+                {
+                    packBusy = false;
+                    BeginInvoke((Action)delegate { if (btnUnzip != null) btnUnzip.Enabled = true; CheckPacks(); });
+                }
+            });
+            return;
+        }
+        packBusy = true;
+        if (btnUnzip != null) { btnUnzip.Enabled = false; btnUnzip.Text = "⬇  准备中…"; }
+        Status("正在获取资源包下载地址…", Color.FromArgb(200, 190, 150));
+        System.Threading.Tasks.Task.Run(delegate
+        {
+            try
+            {
+                DoDownloadAll();
+                packBusy = false;
+                BeginInvoke((Action)delegate { btnUnzip.Enabled = true; UnzipAll(); });
+            }
+            catch (Exception e)
+            {
+                Log("download fail: " + e);
+                packBusy = false;
+                BeginInvoke((Action)delegate
+                {
+                    if (btnUnzip != null) btnUnzip.Enabled = true;
+                    Status("下载失败：" + e.Message, Color.FromArgb(240, 150, 150));
+                });
+            }
+        });
     }
 
     static bool FindAsset(string json, string kw, out string name, out string url)
@@ -818,7 +924,52 @@ class FishSubLauncher : Form
     }
 
     // 解压到 GameSub：兼容「zip 里多套一层目录」和「顶层就是 radio/ music/ …」
+    // 分卷包：xxx.zip.001 + .002 + …按序号拼回一个整 zip。
+    // 拼完落在同目录的 xxx.merged.zip，解压成功后会删掉。
+    string MergeSplit(string firstPart)
+    {
+        string baseName = firstPart.Substring(0, firstPart.Length - 4);   // 去掉 ".001"
+        string merged = baseName + ".merged.zip";
+        using (var outFs = System.IO.File.Create(merged))
+        {
+            for (int i = 1; ; i++)
+            {
+                string part = baseName + "." + i.ToString("000");
+                if (!System.IO.File.Exists(part)) break;
+                using (var inFs = System.IO.File.OpenRead(part)) inFs.CopyTo(outFs, 1 << 20);
+            }
+        }
+        return merged;
+    }
+
     void InstallZip(string zipPath)
+    {
+        string mergedFrom = null;
+        if (zipPath.EndsWith(".001", StringComparison.OrdinalIgnoreCase))
+        {
+            Log("merge split " + System.IO.Path.GetFileName(zipPath));
+            zipPath = MergeSplit(zipPath);
+            mergedFrom = zipPath;
+        }
+        try { InstallZipCore(zipPath); }
+        finally
+        {
+            if (mergedFrom != null)
+            {
+                try { System.IO.File.Delete(mergedFrom); } catch { }
+                // 分片也一起清掉，别在 GameSub 里留 2 GB 垃圾
+                string baseName = mergedFrom.Substring(0, mergedFrom.Length - ".merged.zip".Length);
+                for (int i = 1; ; i++)
+                {
+                    string part = baseName + "." + i.ToString("000");
+                    if (!System.IO.File.Exists(part)) break;
+                    try { System.IO.File.Delete(part); } catch { }
+                }
+            }
+        }
+    }
+
+    void InstallZipCore(string zipPath)
     {
         string gs = System.IO.Path.Combine(here, "GameSub");
         System.IO.Directory.CreateDirectory(gs);
@@ -1744,7 +1895,7 @@ class FishSubLauncher : Form
         catch { return null; }
     }
 
-    // 标题带版本号（FishSub 启动器 v1.7.6），精确匹配会一个都找不到 → 拿前缀比。
+    // 标题带版本号（FishSub 启动器 v1.7.7），精确匹配会一个都找不到 → 拿前缀比。
     static IntPtr FindLauncherWindow()
     {
         IntPtr found = IntPtr.Zero;
