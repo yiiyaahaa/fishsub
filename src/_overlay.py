@@ -15,9 +15,67 @@
     ov.clear(); ov.show(); ov.hide(); ov.close()
 """
 import ctypes
+import os
 import time
 import ctypes.wintypes as wt
 import numpy as np
+
+# ---------- 图标（Veyra QML Canvas 路径光栅化来的 96x96 uint8，预存 .npy 免 PIL 依赖）
+_ICON_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'assets', 'icons', 'hud', 'npy')
+_ICON_BASE = {}
+_ICON_CACHE = {}
+
+
+def _bilinear(img, n):
+    """float32 (h,w) → (n,n)，中心对齐双线性。"""
+    h, w = img.shape
+    ys = (np.arange(n) + 0.5) * h / n - 0.5
+    xs = (np.arange(n) + 0.5) * w / n - 0.5
+    y0 = np.floor(ys).astype(np.int32)
+    x0 = np.floor(xs).astype(np.int32)
+    wy = np.clip(ys - y0, 0.0, 1.0)[:, None].astype(np.float32)
+    wx = np.clip(xs - x0, 0.0, 1.0)[None, :].astype(np.float32)
+    y0c = np.clip(y0, 0, h - 1)
+    y1c = np.clip(y0 + 1, 0, h - 1)
+    x0c = np.clip(x0, 0, w - 1)
+    x1c = np.clip(x0 + 1, 0, w - 1)
+    a = img[y0c][:, x0c] * (1 - wx) * (1 - wy) + img[y0c][:, x1c] * wx * (1 - wy)
+    b = img[y1c][:, x0c] * (1 - wx) * wy + img[y1c][:, x1c] * wx * wy
+    return (a + b).astype(np.float32)
+
+
+def _icon_alpha(name, size):
+    """取图标 alpha（0..1 float32，size×size）；查不到返回 None。"""
+    if not name:
+        return None
+    key = (name, size)
+    hit = _ICON_CACHE.get(key)
+    if hit is not None:
+        return hit
+    base = _ICON_BASE.get(name)
+    if base is None:
+        p = os.path.join(_ICON_DIR, name + '.npy')
+        if not os.path.exists(p):
+            _ICON_BASE[name] = False
+            return None
+        try:
+            base = np.load(p).astype(np.float32) / 255.0
+        except Exception:
+            _ICON_BASE[name] = False
+            return None
+        _ICON_BASE[name] = base
+    if base is False:
+        return None
+    a = base if base.shape == (size, size) else _bilinear(base, size)
+    if len(_ICON_CACHE) > 400:
+        _ICON_CACHE.clear()
+    _ICON_CACHE[key] = a
+    return a
+
+
+def icon_width(name, size):
+    """外部算宽度用：图标存在就返回 size，否则 0。"""
+    return int(size) if _icon_alpha(name, int(size)) is not None else 0
 
 user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
@@ -197,6 +255,9 @@ class Overlay:
         return cov
 
     def text_width(self, text, px, bold=False):
+        # \ufffc 是图标占位符，不是窄字符；留在里面会被量成一个大方块，
+        # 面板宽度直接算到两千多像素、整块被撑出屏幕
+        text = (text or '').replace('\ufffc', '')
         if not (text or '').strip():
             return 0
         hdc = gdi32.CreateCompatibleDC(None)
@@ -211,6 +272,49 @@ class Overlay:
         return max(0, int(layout.right - layout.left))
 
     # ---------- 对外
+    def _put_icon(self, reg, name, size, ix, iy, rgb):
+        a = _icon_alpha(name, size)
+        if a is None:
+            return
+        h2, w2 = a.shape
+        # 图形本身在画布里可能偏上（直升机、墓碑都这样），按真实包围盒补一次垂直居中
+        _ys, _xs = np.nonzero(a > 16)
+        if _ys.size:
+            _dy = int(round(h2 / 2.0 - (_ys.min() + _ys.max() + 1) / 2.0))
+            if _dy > 0:
+                _s = np.zeros_like(a); _s[_dy:] = a[:h2 - _dy]; a = _s
+            elif _dy < 0:
+                _s = np.zeros_like(a); _s[:_dy] = a[-_dy:]; a = _s
+        if ix < 0 or iy < 0 or iy + h2 > reg.shape[0] or ix + w2 > reg.shape[1]:
+            return
+        sub = reg[iy:iy + h2, ix:ix + w2]
+        c = a
+        sub[..., 0] = rgb[2] * c + sub[..., 0] * (1 - c)
+        sub[..., 1] = rgb[1] * c + sub[..., 1] * (1 - c)
+        sub[..., 2] = rgb[0] * c + sub[..., 2] * (1 - c)
+        sub[..., 3] = c * 255 + sub[..., 3] * (1 - c)
+
+    def _put_cov(self, reg, cov, rgb):
+        r, g, b = rgb
+        if reg.shape[0] == cov.shape[0] and reg.shape[1] == cov.shape[1]:
+            sh = cov.copy()
+            _hh, _ww = cov.shape
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)):
+                out = np.zeros_like(cov)          # 不用 np.roll：它会把右列卷到左列
+                out[max(0, -dy):_hh + min(0, -dy), max(0, -dx):_ww + min(0, -dx)] = \
+                    cov[max(0, dy):_hh + min(0, dy), max(0, dx):_ww + min(0, dx)]
+                np.maximum(sh, out, out=sh)
+            c = sh * 0.62
+            reg[:, :, 0] *= (1 - c)
+            reg[:, :, 1] *= (1 - c)
+            reg[:, :, 2] *= (1 - c)
+            reg[:, :, 3] = c * 255 + reg[:, :, 3] * (1 - c)
+        c = cov
+        reg[:, :, 0] = b * c + reg[:, :, 0] * (1 - c)
+        reg[:, :, 1] = g * c + reg[:, :, 1] * (1 - c)
+        reg[:, :, 2] = r * c + reg[:, :, 2] * (1 - c)
+        reg[:, :, 3] = c * 255 + reg[:, :, 3] * (1 - c)
+
     def render(self, items):
         self.buf[:] = 0
         k = getattr(self, 'scale', 1.0)
@@ -242,39 +346,113 @@ class Overlay:
                 lw = w
                 _dx = int(ln.get('dx', 0) or 0)
                 _left = None
-                if _dx:
-                    # 先按对齐方式算起点，再右移 dx：补偿全角标点，但不破坏右对齐
-                    _tw = self.text_width(text, px, ln.get('bold', False))
-                    if ln.get('align', 'center') == 'e':
-                        _left = max(0, int(lw - _tw) + _dx)
+                _base_left = 0
+                _bold = ln.get('bold', False)
+                _al = ln.get('align', 'center')
+                _ics = ln.get('icons')
+                if _ics is None:
+                    _ic1 = ln.get('icon') or ''
+                    _ics = [_ic1] if _ic1 else []
+                if _ics or '\ufffc' in (text or ''):
+                    # 一行可挂多个图标：text 里用 U+FFFC 占位，图标按顺序从左往右排。
+                    # 外观行「\ufffc白人男性 · 上装… \ufffc载具 未知车辆」就是两个图标一行。
+                    _isz = max(8, int(round((ln.get('iconSize') or px * 1.15) * k)))
+                    _gap = max(2, int(round(px * 0.26)))
+                    _t = text or ''
+                    if _ics and '\ufffc' not in _t:
+                        _t = '\ufffc' + _t          # 单图标 = 行首图标
+                    _segs = _t.split('\ufffc')
+                    _parts, _tot = [], 0
+                    for _si, _sg in enumerate(_segs):
+                        if _si:
+                            _nm = _ics[_si - 1] if _si - 1 < len(_ics) else ''
+                            if _nm:
+                                _parts.append(('i', _nm, 0))
+                                _tot += _isz + _gap
+                        if _sg:
+                            _sw = self.text_width(_sg, px, _bold)
+                            _parts.append(('t', _sg, _sw))
+                            _tot += _sw
+                    if _al == 'e':
+                        _cx = max(0, int(lw - _tot))
+                    elif _al in ('w', 'left'):
+                        _cx = 0
                     else:
-                        _left = max(0, int((lw - _tw) // 2) + _dx)
-                cov = self._mask(text, px, ln.get('bold', False), lw, lh,
-                                 ln.get('align', 'center'), 0, _left)
-                r, g, b = ln.get('rgb', (255, 255, 255))
-                oy = int(round(ln.get('y', 0) * k))
-                if oy + lh > h:
-                    break
-                reg = dst[oy:oy + lh]
-                # 先铺一层 1px 外扩的暗影（不需要底板也能压在亮背景上）
-                if lh == cov.shape[0] and w == cov.shape[1]:
-                    sh = cov.copy()
-                    _hh, _ww = cov.shape
-                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)):
-                        out = np.zeros_like(cov)          # 不用 np.roll：它会把右列卷到左列
-                        out[max(0, -dy):_hh + min(0, -dy), max(0, -dx):_ww + min(0, -dx)] = \
-                            cov[max(0, dy):_hh + min(0, dy), max(0, dx):_ww + min(0, dx)]
-                        np.maximum(sh, out, out=sh)
-                    c = sh * 0.62
-                    reg[:, :, 0] *= (1 - c)
-                    reg[:, :, 1] *= (1 - c)
-                    reg[:, :, 2] *= (1 - c)
+                        _cx = max(0, int((lw - _tot) // 2))
+                    _cx = max(0, _cx + _dx)
+                    oy = int(round(ln.get('y', 0) * k))
+                    if oy + lh > h:
+                        break
+                    reg = dst[oy:oy + lh]
+                    _rgb = ln.get('rgb', (255, 255, 255))
+                    for _pp in _parts:
+                        if _pp[0] == 'i':
+                            self._put_icon(reg, _pp[1], _isz, _cx, max(0, (lh - _isz) // 2), _rgb)
+                            _cx += _isz + _gap
+                        else:
+                            self._put_cov(reg, self._mask(_pp[1], px, _bold, lw, lh, 'w', 0, _cx), _rgb)
+                            _cx += _pp[2]
+                else:
+                    _ic = ln.get('icon') or ''
+                    _isz = 0
+                    _gap = 0
+                    if _ic:
+                        _isz = max(8, int(round((ln.get('iconSize') or px * 1.15) * k)))
+                        _gap = max(2, int(round(px * 0.26)))
+                    if _dx or _ic:
+                        # 先按对齐方式算起点，再右移 dx：补偿全角标点，但不破坏右对齐
+                        _tw = self.text_width(text, px, ln.get('bold', False))
+                        _al = ln.get('align', 'center')
+                        _lead = (_isz + _gap) if _ic else 0
+                        _tot = _lead + _tw
+                        if _al == 'e':
+                            _base_left = max(0, int(lw - _tot))
+                        elif _al in ('w', 'left'):
+                            _base_left = 0
+                        else:
+                            _base_left = max(0, int((lw - _tot) // 2))
+                        _left = max(0, _base_left + _lead + _dx)
+                    cov = self._mask(text, px, ln.get('bold', False), lw, lh,
+                                     ln.get('align', 'center'), 0, _left)
+                    r, g, b = ln.get('rgb', (255, 255, 255))
+                    oy = int(round(ln.get('y', 0) * k))
+                    if oy + lh > h:
+                        break
+                    reg = dst[oy:oy + lh]
+                    # 行内图标：画在文字左侧，垂直居中在这行里（颜色跟随该行 rgb）
+                    if _ic:
+                        _alpha = _icon_alpha(_ic, _isz)
+                        if _alpha is not None:
+                            _iy = max(0, (lh - _isz) // 2)
+                            _ix = int(_base_left)
+                            _h2, _w2 = _alpha.shape
+                            if _ix >= 0 and _iy + _h2 <= reg.shape[0] and _ix + _w2 <= reg.shape[1]:
+                                _sub = reg[_iy:_iy + _h2, _ix:_ix + _w2]
+                                _r, _g, _b = ln.get('rgb', (255, 255, 255))
+                                _c = _alpha
+                                _sub[..., 0] = _b * _c + _sub[..., 0] * (1 - _c)
+                                _sub[..., 1] = _g * _c + _sub[..., 1] * (1 - _c)
+                                _sub[..., 2] = _r * _c + _sub[..., 2] * (1 - _c)
+                                _sub[..., 3] = _c * 255 + _sub[..., 3] * (1 - _c)
+                    # 先铺一层 1px 外扩的暗影（不需要底板也能压在亮背景上）
+                    if lh == cov.shape[0] and w == cov.shape[1]:
+                        sh = cov.copy()
+                        _hh, _ww = cov.shape
+                        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)):
+                            out = np.zeros_like(cov)          # 不用 np.roll：它会把右列卷到左列
+                            out[max(0, -dy):_hh + min(0, -dy), max(0, -dx):_ww + min(0, -dx)] = \
+                                cov[max(0, dy):_hh + min(0, dy), max(0, dx):_ww + min(0, dx)]
+                            np.maximum(sh, out, out=sh)
+                        c = sh * 0.62
+                        reg[:, :, 0] *= (1 - c)
+                        reg[:, :, 1] *= (1 - c)
+                        reg[:, :, 2] *= (1 - c)
+                        reg[:, :, 3] = c * 255 + reg[:, :, 3] * (1 - c)
+                    c = cov
+                    reg[:, :, 0] = b * c + reg[:, :, 0] * (1 - c)
+                    reg[:, :, 1] = g * c + reg[:, :, 1] * (1 - c)
+                    reg[:, :, 2] = r * c + reg[:, :, 2] * (1 - c)
                     reg[:, :, 3] = c * 255 + reg[:, :, 3] * (1 - c)
-                c = cov
-                reg[:, :, 0] = b * c + reg[:, :, 0] * (1 - c)
-                reg[:, :, 1] = g * c + reg[:, :, 1] * (1 - c)
-                reg[:, :, 2] = r * c + reg[:, :, 2] * (1 - c)
-                reg[:, :, 3] = c * 255 + reg[:, :, 3] * (1 - c)
             self.buf[y:y + h, x:x + w] = np.clip(dst, 0, 255).astype(np.uint8)
         np.copyto(np.ctypeslib.as_array(ctypes.cast(self.bits, ctypes.POINTER(ctypes.c_ubyte)),
                                         shape=(self.sh * self.sw * 4,)).reshape(self.sh, self.sw, 4),

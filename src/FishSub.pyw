@@ -81,7 +81,7 @@ USE_WORKER = True
 
 BAR_KEYS = ('music', 'radio', 'npc', 'station', 'policehud')
 BAR_TITLES = {'music': '歌词', 'radio': '电台', 'npc': '路人', 'station': '电台名', 'policehud': '警情面板'}
-BAR_LINES = {'music': 5, 'radio': 3, 'npc': 3, 'station': 1, 'policehud': 6}
+BAR_LINES = {'music': 5, 'radio': 3, 'npc': 3, 'station': 1, 'policehud': 6}   # 标题/外观/单位/位置/中文/英文
 BAR_WIDTH = {'music': 820, 'radio': 720, 'npc': 640, 'station': 520, 'policehud': 1800}
 
 STATION_SEPS = ('\u00b7', '\u2027', '\u2022', '\u30fb', '|')
@@ -139,7 +139,29 @@ def station_map():
 _SONG_STATION = {}
 _RADIO_KIND = {}
 
-POLICE_SUB = os.path.join(HERE, 'GameSub', 'police', 'unified.subtitles.zh-Hans.sqlite')
+POLICE_SUB_FALLBACK = os.path.join(HERE, 'GameSub', 'police', 'unified.subtitles.zh-Hans.sqlite')
+
+
+def _police_sub_resolve():
+    """警用字幕库按资源清单找：新版把整套库塞在 police/<revision>/ 子目录里。"""
+    try:
+        with open(os.path.join(HERE, 'GameSub', 'resources.json'), encoding='utf-8') as fh:
+            conf = json.load(fh)
+        for item in conf.get('resources') or []:
+            if item.get('id') != 'police_unified':
+                continue
+            subs = item.get('subtitles') or {}
+            rel = subs.get('zh-Hans') or subs.get('default') or ''
+            if rel:
+                path = os.path.join(HERE, 'GameSub', *rel.replace('\\', '/').split('/'))
+                if os.path.exists(path):
+                    return path
+    except Exception:
+        pass
+    return POLICE_SUB_FALLBACK
+
+
+POLICE_SUB = _police_sub_resolve()
 _POLICE_ZH = {}
 _POLICE_DB = [None]
 
@@ -168,6 +190,10 @@ def police_zh(aid):
     aid = (aid or '').strip()
     if not aid:
         return ''
+    # tracks 里的 id 带资源名前缀（aviation_atc_heli_v1:audio_xxx），
+    # 字幕表存的是裸 id，不剥前缀会一条都查不到 —— 面板播报整行消失就是这个
+    if ':' in aid:
+        aid = aid.rsplit(':', 1)[-1]
     if aid in _POLICE_ZH:
         return _POLICE_ZH[aid]
     if _POLICE_DB[0] is None:
@@ -197,17 +223,78 @@ STATIONS_ZH_PATH = os.path.join(HERE, 'stations_zh.json')
 STATION_HOLD = 15.0      # 由音乐/电台事件流续命：还在放就一直在，没事件自然消失
 STATION_UNKNOWN = '歌曲未匹配电台'
 POLICE_UNIT_ZH = {'tracking': '跟踪', 'tactical': '战术', 'air': '空中', 'patrol': '巡逻',
-                  'k9': '警犬', 'traffic': '交通', 'swat': '特警', 'detective': '侦查'}
+                  'k9': '警犬', 'traffic': '交通', 'swat': '特警', 'detective': '侦查',
+                  'roadblock': '路障', 'barricade': '路障', 'boat': '水上', 'marine': '水上'}
 POLICE_STAGE_ZH = {'enroute': '在途', 'on_scene': '已到场', 'deployed': '部署中', 'deploying': '部署中',
                    'waiting': '等待', 'clearing': '撤离中', 'withdrawn': '已撤离', 'searching': '搜索',
                    'arriving': '在途', 'staging': '待命', 'requested': '已请求', 'ordered': '已下令',
                    'unavailable': '不可用', 'returning': '返航', 'refueling': '加油中',
-                   'expected': '预计到达', 'dispatched': '已派出', 'reported': '已通报'}
+                   'expected': '预计到达', 'dispatched': '已派出', 'reported': '已通报',
+                   'withdrawing': '撤离中'}
 POLICE_PART_ZH = {'top': '上装', 'bottom': '下装', 'fullBody': '全身', 'headgear': '头饰'}
 POLICE_SEARCH_ZH = {'searching': '搜索中', 'resumed': '恢复搜索', 'suspended': '暂停搜索',
-                    'withdrawn': '已撤回', 'blockade': '路障已设置'}
+                    'withdrawn': '已撤回', 'blockade': '路障已设置',
+                    # 库里实际出现的就这两个值（ordered / active），原来没收录会直接显示英文
+                    'ordered': '搜索已下令', 'active': '搜索进行中'}
+# location.role：同一条地名配不同 role 意思完全不同（报案地点 / 正赶往 / 路障点 / 证据销毁点）
+POLICE_LOC_ROLE_ZH = {'incident_site': '事发地', 'possible_incident_site': '疑似事发地',
+                      'reported': '报案地点', 'route': '行进路线',
+                      'police_destination': '警力前往', 'recorded_sighting': '记录目击',
+                      'last_seen': '最后目击', 'observed': '目击点',
+                      'departed_from': '出发地', 'police_origin': '警力起点',
+                      'evidence_tampering_site': '证据销毁点', 'roadblock_site': '路障点',
+                      'last_reported_vicinity': '通报范围', 'passed_landmark': '途经地标',
+                      # 这几个原来没收录，屏幕上统统显示成「最后位置」
+                      'officer_casualty_site': '警员伤亡地点',
+                      'abandoned_vehicle_site': '遗弃车辆地点',
+                      'located_vehicle_site': '嫌疑车辆位置',
+                      'victim_shooting_site': '枪击地点',
+                      'victim_assault_site': '袭击地点',
+                      'collision_site': '碰撞地点',
+                      'caller_origin': '报案人位置',
+                      'possible_vicinity': '可能范围',
+                      'landmark_reference': '地标参照',
+                      'suspect_destination': '嫌犯去向',
+                      'search_area': '搜索区域'}
+# 位置行的图标：认得出场景的给专属图标，其余还是定位针 / 脚印
+POLICE_LOC_ICON = {'officer_casualty_site': 'casualty', 'collision_site': 'crash',
+                   'search_area': 'searching', 'victim_shooting_site': 'gun_confirmed',
+                   'victim_assault_site': 'gun_confirmed',
+                   'abandoned_vehicle_site': 'car', 'located_vehicle_site': 'car',
+                   'last_seen': 'footprint', 'last_reported_vicinity': 'footprint',
+                   'recorded_sighting': 'pin', 'observed': 'pin'}
+POLICE_VISUAL_ZH = {'reported': '已通报', 'visual': '目视中',
+                    'suspected': '疑似目击', 'lost': '失去目视'}
+# 行内图标（_overlay.py 从 assets/icons/hud/npy/*.npy 载入，路径抄自 Veyra 的
+# PoliceChannelOverlay.qml:1794 / :1993 / :2110，同一套设计语言）
+POLICE_VISUAL_ICON = {'reported': 'reported', 'visual': 'eye', 'regained': 'eye_regained',
+                      'suspected': 'suspected', 'lost': 'eye_lost',
+                      'searching': 'searching', 'standdown': 'standdown'}
+# 搜索状态：原来一律画搜索弧，暂停/撤回/路障也都是它
+POLICE_SEARCH_ICON = {'searching': 'searching', 'active': 'searching', 'ordered': 'searching',
+                      'resumed': 'searching', 'suspended': 'search_pause',
+                      'withdrawn': 'standdown', 'blockade': 'roadblock'}
+
+
+def _mobility_icon(mob):
+    """载具行图标：空中/跳伞走飞机，水里走船，其余按 mode。"""
+    if not isinstance(mob, dict):
+        return 'car'
+    rm = str(mob.get('reportedMode') or '').lower()
+    mode = str(mob.get('mode') or '').lower()
+    if rm in ('airborne', 'parachute') or mode in ('aircraft', 'air'):
+        return 'aircraft'
+    if mode in ('boat', 'water', 'swim', 'swimming') or rm in ('swimming',):
+        return 'boat'
+    if mode == 'foot' or rm == 'foot':
+        return 'foot'
+    if mode == 'bicycle' or rm in ('bicycle', 'biking', 'cycling'):
+        return 'bicycle'
+    return 'car'
 POLICE_TAGS = {'reported': '已响应', 'responding': '已响应', 'heat': '追捕中',
-               'heat_known': '追捕中 · 特征已锁定', 'heat_unknown': '追捕中 · 特征不明'}
+               'heat_known': '追捕中 · 特征已锁定', 'heat_unknown': '追捕中 · 特征不明',
+               # wantedPhase 真实值域里 pursuit / visual_lost 原来没收录，追捕时标题会退化成「警情」
+               'pursuit': '目视追捕', 'visual_lost': '失去目视'}
 
 _ZH = {}
 
@@ -293,7 +380,7 @@ def music_key_map():
 DEFAULTS = dict(
     device='auto', auto_device=True, hold=2.4, font='Microsoft YaHei', color='#ffffff',
     size=26, visible=True, offset_ms=0, music=True, caption=True, status=False,
-    game_only=True, game_process='larp,larpcity,vodka,lvegas,moxya,gta6,scarlett,scarlettx,xvalkyrie,victory,darner,arclab,game_scarlett_master', align='right',
+    game_only=True, game_process='larp,larpcity,vodka,lvegas,moxya,gta,gta6,scarlett,scarlettx,xvalkyrie,victory,darner,arclab,game_scarlett_master,america,americalauncher,americaluncher,rockstar,rockstargames,rockstarlauncher,rgl,vicecity,grandtheftauto', align='right',
     last_station='',
     bars={k: dict(x=0, y=0, w=BAR_WIDTH[k], scale=1.0, lines=BAR_LINES[k],
                    on=True, placed=False, color='',
@@ -493,6 +580,48 @@ STOP_FLAG = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'stop.flag'
 _FE = {'t': 0.0, 'ok': True, 'name': '', 'seen': 0.0}
 
 
+# 浏览器 / 聊天 / 编辑器：标题里写着 GTA、连麦聊天时也常见，
+# 这些前台一律不看标题，否则 B 站一个「GTA6 字幕 MOD」的视频标题就能把字幕挂上去
+_UI_PROCESS = frozenset((
+    'chrome.exe', 'msedge.exe', 'firefox.exe', 'quark.exe', 'brave.exe',
+    'opera.exe', 'vivaldi.exe', 'iexplore.exe', '360se.exe', '360chrome.exe',
+    'qqbrowser.exe', 'sogouexplorer.exe', 'maxthon.exe',
+    'qq.exe', 'wechat.exe', 'weixin.exe', 'tim.exe', 'dingtalk.exe',
+    'discord.exe', 'telegram.exe', 'feishu.exe', 'wework.exe',
+    'explorer.exe', 'code.exe', 'code - insiders.exe', 'windowsterminal.exe',
+    'powershell.exe', 'pwsh.exe', 'cmd.exe', 'notepad.exe',
+))
+
+
+_GAME_TITLE_RE = re.compile(
+    r'grand\s+theft\s+auto'
+    r'|\bgta\s*(?:v|vi|v i|6|5)\b'
+    r'|\bvice\s*city\b'
+    r'|\bscarlett\b|\bvodka\b|\blarp\s*city\b'
+    r'|\bxvalkyrie\b|\bmoxya\b|\blvegas\b|\bdarner\b|\barclab\b'
+    # 非主流启动器：游戏进程/启动器窗口未必带 gta6 字样，单独认一批厂商与启动器名
+    r'|\bamerica\s*l(?:a)?unch(?:er)?\b'
+    r'|\brockstar\b',
+    re.I)
+
+
+def _game_title_hit(title, games):
+    """标题里出现整词的 Grand Theft Auto / GTA V / Vice City 才当作在游戏里。
+
+    不能拿子串直接比：会话窗口标题写着「对比 GtaSub 与 fishsub 项目」，
+    'gta' 一命中就把聊天窗口当成游戏，字幕会一直压在别的软件上。
+    """
+    t = (title or '').lower()
+    if not t:
+        return False
+    if _GAME_TITLE_RE.search(t):
+        return True
+    for g in games:
+        if g and re.search(r'(?<![a-z0-9])' + re.escape(g) + r'(?![a-z0-9])', t):
+            return True
+    return False
+
+
 def in_game():
     """只在游戏窗口在前台时返回 True（每 0.25 秒最多探一次）。
 
@@ -508,13 +637,12 @@ def in_game():
         _FE['name'] = front_exe()
         games = [x.strip().lower() for x in str(conf.get('game_process', '')).split(',') if x.strip()]
         _FE['ok'] = bool(_FE['name']) and any(g in _FE['name'] for g in games)
-        if not _FE['ok'] and _FE['name']:
+        if not _FE['ok'] and _FE['name'] and _FE['name'] not in _UI_PROCESS:
             # 兼容层分支（vodka / larpcity / lvegas / moxya …）自带启动器，前台可能是
             # 启动器进程，名字对不上就再看一眼窗口标题：标题带名单里的词，
             # 或带 GTA 相关的项目名，都算在游戏里。
-            ttl = front_title().lower()
-            _FE['ok'] = any(g in ttl for g in games) or any(
-                k in ttl for k in ('gta', 'vice', 'scarlett', 'vodka', 'larp', 'victory'))
+            ttl = front_title()
+            _FE['ok'] = _game_title_hit(ttl, games)
         if _FE['ok']:
             _FE['seen'] = now
     if _FE['ok']:
@@ -1008,6 +1136,8 @@ class Engine:
                 self.log('no loopback device')
                 return
             self.device = 'loopback:%d' % idx
+            # 这台 XIBERIA 的回环只认 192000，压到 48000 直接
+            # OSError -9997 Invalid sample rate 然后每秒崩一次 —— 按设备默认走。
             rate = int(info['defaultSampleRate'])
             channels = max(1, int(info['maxInputChannels']))
             block = max(256, rate // 10)
@@ -1046,7 +1176,17 @@ class Engine:
                         threading.Thread(target=self.start, args=(self.device,),
                                          daemon=True).start()
                         return
-                if channels > 1 and y.size % channels == 0:
+                if channels > 2 and y.size % channels == 0:
+                    # 多声道端点（耳机的 7.1 虚拟环绕常见 8 声道）声音不一定落在
+                    # 前两道：按累计能量挑最响的两道，换个用户的设备也能对上。
+                    _m = y.reshape(-1, channels)
+                    _e = np.abs(_m).mean(axis=0)
+                    _prev = getattr(self, '_ch_energy', None)
+                    self._ch_energy = _e if _prev is None or _prev.shape != _e.shape else _prev * 0.85 + _e * 0.15
+                    _pick = np.sort(np.argsort(self._ch_energy)[::-1][:2])
+                    y = np.stack([resample(_m[:, _pick[0]], rate, SR),
+                                  resample(_m[:, _pick[1]], rate, SR)], axis=1).ravel()
+                elif channels > 1 and y.size % channels == 0:
                     y = y.reshape(-1, channels)[:, :2]
                     if y.shape[1] == 1:
                         y = np.repeat(y, 2, axis=1)
@@ -1080,6 +1220,99 @@ class Engine:
 # ---------------------------------------------------------------- 单条字幕窗
 KIND_PX = {'t': 0.56, 'c': 1.0, 'e': 0.72}
 KIND_FG = {'t': '#ff9ec7', 'c': '#ffffff', 'e': '#cfd8e3'}
+
+# 警用电台的说话方：引擎的 speaker_role（三档）优先，字幕库现成的中文 speaker 兜底。
+POLICE_ROLE_ZH = {'dispatcher': '调度', 'officer': '警员', 'air_dispatch': '空中调度',
+                  'military': '军方', 'air_unit': '空中单位'}
+# 播报行前面那个小图标：只给认得出来的角色挂，认不出就空着（不挂兜底信号柱，免得多余）
+POLICE_SPK_ICON = {'调度': 'spk_dispatcher', '警员': 'spk_officer',
+                   '空中调度': 'air',            # 说话的就是天上那架，塔台太绕
+                   '军方': 'spk_military', '空中单位': 'spk_air_unit'}
+# 单位类型 -> 图标（空中/战术/特警/路障/水上 是日志里真实出现过的五种）
+# 引擎给的是中文字面值（police_scope_recipes.py），短名/全名都收
+POLICE_UNIT_ICON = {'空中': 'air', '空中单位': 'air',
+                    '战术': 'tactical', '战术单位': 'tactical',
+                    '特警': 'swat', '警犬': 'k9', '警犬单位': 'k9',
+                    '路障': 'roadblock', '水上': 'boat', '水上单位': 'boat',
+                    '警力': 'badge', '巡逻': 'badge', '侦查': 'badge', '跟踪': 'badge',
+                    '交通': 'car', '增援': 'reinforce', '急救': 'emt', '消防': 'fire',
+                    '海岸警卫队': 'coastguard', '绳降单位': 'rappel', '国安局': 'noose',
+                    '军方增援': 'military', '坦克支援': 'tank'}
+# 兜底：值域实测 39 种中文单位名（警力/增援/空中一号/狙击组/谈判人员…），
+# 穷举必漏，按关键词归类；顺序从具体到泛化，命中即返回。
+POLICE_UNIT_RULES = (
+    (('狙击',), 'sniper'),
+    (('拖车',), 'tow'),
+    (('谈判',), 'negotiator'),
+    (('鉴证',), 'forensics'),
+    (('掩护',), 'cover'),
+    (('坦克', '装甲'), 'tank'),
+    (('空中', '直升机'), 'air'),
+    (('警犬',), 'k9'),
+    (('水上', '水警', '海岸'), 'boat'),
+    (('消防',), 'fire'),
+    (('急救', '医疗', '兽医'), 'emt'),
+    (('国安',), 'noose'),
+    (('特警', 'swat', 'SWAT'), 'swat'),
+    (('战术',), 'tactical'),
+    (('绳降',), 'rappel'),
+    (('路障',), 'roadblock'),
+    (('军方', '军事'), 'military'),
+    (('增援', '支援', '快速响应'), 'reinforce'),
+    (('警力', '警'), 'badge'),
+)
+
+
+def _unit_icon(u):
+    """单位名 → 图标名；精确表优先，其次关键词，认不出就不挂图标。"""
+    u = str(u or '').strip()
+    if not u:
+        return ''
+    hit = POLICE_UNIT_ICON.get(u)
+    if hit:
+        return hit
+    for keys, name in POLICE_UNIT_RULES:
+        if any(k in u for k in keys):
+            return name
+    return ''
+# 威胁三档：实心枪 / 轮廓枪 / 淡枪
+POLICE_THREAT_ICON = {'确认持械': 'gun_confirmed', '武装嫌犯': 'gun_confirmed',
+                      '重武装嫌犯': 'gun_confirmed', '疑似持械': 'gun_suspected',
+                      '可能携带武器': 'gun_maybe'}
+# 播报里已经在喊开火，威胁还停在「疑似」就是自相矛盾——就地升级
+POLICE_FIRE_WORDS = ('开火', '交火', '枪响', '开枪', '射击', '火力压制')
+POLICE_THREAT_UPGRADE = ('可能携带武器', '疑似持械', '武装嫌犯')
+POLICE_ROLE_FG = {'dispatcher': '#7fd1ff', 'officer': '#ffd166', 'air_dispatch': '#a6f0c6',
+                  'military': '#ff9f7f', 'air_unit': '#c6b3ff'}
+POLICE_SPEAKER_ZH = {'空中警用扩音': ('空中扩音', '#a6f0c6'), '机场塔台': ('塔台', '#c6b3ff')}
+
+
+def _kind_parts(kind):
+    # kind 可以带颜色后缀：'c|#ffd166' -> ('c', '#ffd166')，其余原样返回、颜色为空
+    if isinstance(kind, str) and '|' in kind:
+        base, _, fg = kind.partition('|')
+        return base, fg
+    return kind, ''
+
+
+def _kbase(kind):
+    return _kind_parts(kind)[0]
+
+
+def police_voice(ev, item=None):
+    # 这条警情是谁在说：返回 (中文标签, 颜色)，认不出就 ('', '')
+    item = item if isinstance(item, dict) else {}
+    ev = ev if isinstance(ev, dict) else {}
+    role = (item.get('speaker_role') or ev.get('speaker_role') or '').strip()
+    if role:
+        # 呼号（726 / 438 这类纯数字）不是角色名，补成「警员 726」
+        if role.isdigit() and len(role) <= 5:
+            return '警员 ' + role, POLICE_ROLE_FG.get('officer', '')
+        return POLICE_ROLE_ZH.get(role, role), POLICE_ROLE_FG.get(role, '')
+    spk = (item.get('speaker') or ev.get('speaker') or '').strip()
+    if spk in POLICE_SPEAKER_ZH:
+        return POLICE_SPEAKER_ZH[spk]
+    return '', ''
 
 SAMPLE = {
     # 歌名行也要占位，否则布局里量到的高度比游戏里矮一行
@@ -1160,6 +1393,8 @@ class Bar:
         self.until = 0.0
         self._shown = False
         self._ov_item = None
+        self.line_icons = {}          # 行索引 → 图标名（_overlay 在文字左侧画）
+        self._police_panel_icons = []
         self._police_status = None
         self._police_stamp = 0.0
         self._police_subj = ''
@@ -1205,7 +1440,7 @@ class Bar:
         self.shadows = []
         s = self.s()
         px = self.px()
-        lines = max(1, min(6, int(self.cfg['lines'])))
+        lines = max(1, min(7, int(self.cfg['lines'])))
         line_h = max(px + 4, int(px * 1.28))
         # w 一律不低于内置设计宽（BAR_WIDTH）：config.json 里的 w 会被旧版本、
         # 启动器、热重载在不同时候写成 320/820 两个值，跟着它走设置模式就是
@@ -1389,18 +1624,18 @@ class Bar:
 
         def font_for(px, kind):
             return tkfont.Font(family=fam, size=-px,
-                               weight='bold' if kind == 'c' else 'normal')
+                               weight='bold' if _kbase(kind) == 'c' else 'normal')
 
         def px_of(kind):
-            return max(13, int(round(base * KIND_PX.get(kind, 0.7))))
+            return max(13, int(round(base * KIND_PX.get(_kbase(kind), 0.7))))
 
         own = (self.cfg.get('color') or '').strip()
 
         def fg_for(kind):
             # 自定义颜色只作用这条的主行；上一句/英文原文/标签保持默认
-            if kind == 'c':
+            if _kbase(kind) == 'c':
                 return own or conf['color']
-            return KIND_FG.get(kind, '#cfd8e3')
+            return KIND_FG.get(_kbase(kind), '#cfd8e3')
 
         sizes = []
         for lb, (text, kind) in zip(self.labels, self.lines):
@@ -1410,16 +1645,16 @@ class Bar:
             # 不缩字号：量出这行要占几行，多出来的按行折行（字号保持档位不变）
             wid = f.measure(text) if text else 0
             # 只在这里算一次折行，绘制端直接用结果，避免两套量宽（Tk / GDI）在边界上打架
-            chunks = self._wrap_px(text, px, wrap_room, kind == 'c') if (text and wid > wrap_room) else [text or '']
+            chunks = self._wrap_px(text, px, wrap_room, _kbase(kind) == 'c') if (text and wid > wrap_room) else [text or '']
             nlines = len(chunks)
             wrap = nlines > 1
-            fg = fg_for(kind)
+            fg = _kind_parts(kind)[1] or fg_for(kind)
             # anchor 必须在每次 apply 时一起改：改对齐后 label 是复用的，
             # 只改 justify 不改 anchor，示例框仍按旧对齐贴边（看起来"往右偏"）
             _anc = {'left': 'w', 'center': 'center', 'right': 'e'}[al]
             lb.configure(text=text, fg=fg, justify=jus, anchor=_anc,
                          wraplength=(wrap_room if wrap else 0),
-                         font=(fam, -px, 'bold' if kind == 'c' else 'normal'))
+                         font=(fam, -px, 'bold' if _kbase(kind) == 'c' else 'normal'))
             sizes.append((px, kind, text, wrap, f.metrics('linespace'), nlines, chunks))
 
         _anc_all = {'left': 'w', 'center': 'center', 'right': 'e'}[al]
@@ -1432,7 +1667,7 @@ class Bar:
         # 紧凑行距：按各自字高排，整体在窗内垂直居中；换行的行按实际行数占高
         gaps = []
         for (px, kind, _t, _wrap, _ls, nlines, _ch) in sizes:
-            if kind in ('t', 'c'):
+            if _kbase(kind) in ('t', 'c'):
                 g = int(px * 1.24)
             else:
                 g = int(px * 1.30)
@@ -1532,7 +1767,7 @@ class Bar:
                 off = max(1, int(px * 0.055))
                 sh.configure(text=text, justify='center',
                              wraplength=(room if _w else 0),
-                             font=(fam, -px, 'bold' if kind == 'c' else 'normal'))
+                             font=(fam, -px, 'bold' if _kbase(kind) == 'c' else 'normal'))
                 for _dx, _dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
                     sh.place(x=off + _pull + _dx, y=y + off + _dy,
                              width=self.w - _pull, height=g)
@@ -1577,32 +1812,44 @@ class Bar:
         room = max(160, _sw0 - int(96 * _s))
         items = []
         ly = 0
-        for (px, kind, text, _wrap, _ls, _nl, _chunks0), g in zip(sizes, gaps):
+        for _bi, ((px, kind, text, _wrap, _ls, _nl, _chunks0), g) in enumerate(zip(sizes, gaps)):
             if (text or '').strip():
+                _ic = (getattr(self, 'line_icons', None) or {}).get(_bi, '')
                 # 行尾是全角标点时，那个标点占一格、墨迹只占左半格，
                 # 居中会把整行的视觉重心往左拉——往右补四分之一字宽
                 _tx = (text or '').rstrip()
                 _dx = int(px * 0.25) if (self.align_code() != 'w' and _tx and _tx[-1] in '。，、！？；：'
                                          and any('\u4e00' <= ch <= '\u9fff' for ch in _tx)) else 0
-                _rgb = _hex_rgb(self.cfg.get('color') if kind == 'c' else None,
-                                KIND_FG.get(kind, '#cfd8e3'))
+                _kfg = _kind_parts(kind)[1]
+                _rgb = _hex_rgb(_kfg or (self.cfg.get('color') if _kbase(kind) == 'c' else None),
+                                KIND_FG.get(_kbase(kind), '#cfd8e3'))
                 _align = {'w': 'w', 'c': 'center', 'e': 'e'}[self.align_code()]
                 _chunks = _chunks0 or [text]
-                _lh = int(px * (1.24 if kind in ('t', 'c') else 1.30))
+                _lh = int(px * (1.24 if _kbase(kind) in ('t', 'c') else 1.30))
                 _oy = ly
                 for _ci, _ch in enumerate(_chunks):
                     items.append({
                         'text': _ch, 'px': px, 'lineH': _lh,
                         'y': _oy + _ci * _lh,
                         'dx': _dx if _ci == len(_chunks) - 1 else 0,
-                        'bold': kind == 'c', 'align': _align, 'rgb': _rgb,
+                        'bold': _kbase(kind) == 'c', 'align': _align, 'rgb': _rgb,
+                        'icons': (list(_ic) if _ci == 0 else []) if _ic else [],
                     })
             ly += g
         # 底板按字宽收紧，右边/中心对齐不变
         pad = 16
         need = 0
         for it in items:
-            need = max(need, OVERLAY.text_width(it['text'], it['px'], it['bold']))
+            # \ufffc 是图标占位符，不是字：不剔掉会被量成一个巨大的方块，
+            # 面板宽度能算到 2700px，整块被撑到屏幕外（22:14 日志里的 2701x346）
+            _n = OVERLAY.text_width((it['text'] or '').replace('\ufffc', ''),
+                                    it['px'], it['bold'])
+            _ics = it.get('icons') or []
+            if _ics:
+                # 图标宽度要与 _overlay.render 里的算法一致，否则要么盖字要么多留白
+                _isz = max(8, int(round(it['px'] * 1.15)))
+                _n += len(_ics) * (_isz + max(2, int(round(it['px'] * 0.26))))
+            need = max(need, _n)
         need = int(need) + pad * 2
         _vx, _vy, sw, _vh = screen_rect(self.cfg.get('x'), self.cfg.get('y'))
         _a = self.align_code()
@@ -1648,7 +1895,7 @@ class Bar:
                                               0x0001 | 0x0002 | 0x0010)
 
     # ---- 内容
-    def set_lines(self, lines, hold=None, sticky=False):
+    def set_lines(self, lines, hold=None, sticky=False, icons=None):
         if self.config_mode and not sticky:
             return                      # 配置模式只显示示例，不让真实字幕改写
         lines = list(lines)[:len(self.labels)]
@@ -1666,6 +1913,7 @@ class Bar:
                 self.until = max(self.until, time.monotonic() + 1.4)
             return
         self.lines = lines
+        self.line_icons = dict(icons or {})   # 普通字幕不传 icons，残留图标一律清掉
         log('set', self.key, '|'.join('%s%s' % ('>' if hl else ' ', (t or '')[:28])
                                       for t, hl in lines))
         self.apply()
@@ -1685,6 +1933,7 @@ class Bar:
         self.until = 0.0
         self._dying = 0.0
         self.lines = [('', 'e')] * len(self.labels)
+        self.line_icons = {}
         self.apply()
         self.win.withdraw()
         self._shown = False
@@ -1826,7 +2075,7 @@ class Bar:
 
     def show_sample(self):
         base = list(SAMPLE.get(self.key) or [('示例', 'c')])
-        want = max(1, min(6, int(self.cfg['lines'])))
+        want = max(1, min(7, int(self.cfg['lines'])))
         while len(base) < want:
             base.append(('', False))
         self.set_lines(base[:want], sticky=True)
@@ -2025,7 +2274,8 @@ class App:
         self.devices = probe_devices()
         self.device_label = self.label_for(conf['device'])
         self.started = time.monotonic()
-        self._police_say = ('', 0.0)
+        self._police_say = []
+        self._police_en = ('', 0.0)
         self._last_audio = time.monotonic()      # 最近一次收到任何音频事件
         self._eng_state = ''                     # 引擎自报状态（SEARCHING / LOCKED …）
         self._eng_restart_at = 0.0               # 上次自动重启 worker 的时间
@@ -2331,8 +2581,53 @@ class App:
                         if t and not t.startswith('警情') and any('\u4e00' <= ch <= '\u9fff' for ch in t):
                             text = t
                             break
+                _en0 = ''
+                for _t, _k in (say or []):
+                    if _kbase(_k) == 'e' and (_t or '').strip():
+                        _en0 = _t.strip()
+                        break
+                # 字幕库查不到中文时 text 是空的，面板就会整行消失；用英文顶上
+                if not text and _en0:
+                    text = _en0
                 if text:
-                    self._police_say = (text, time.monotonic())
+                    _now = time.monotonic()
+                    _en = _en0
+                    _vl, _vfg = (police_voice(ev, item) or ('', ''))[:2]
+                    if not _vl:
+                        # 引擎只给了呼号、没给角色时，呼号藏在台词开头：「726 正赶往…」
+                        _mc = re.match(r'^(\d{1,5})\s*[，,：:]?\s*', text)
+                        if _mc:
+                            _vl = '警员 ' + _mc.group(1)
+                            _vfg = POLICE_ROLE_FG.get('officer', '')
+                            text = text[_mc.end():].strip() or text
+                        else:
+                            # 库里那 4.4 万条 speaker 为空的台词，从内容认人：
+                            # 「调度中心，我们他妈的增援在哪？」= 警员在喊调度；「各单位注意…」才是调度说的
+                            if re.match(r'^调度(中心|台)?[，,：:]', text):
+                                _vl = '警员'
+                                _vfg = POLICE_ROLE_FG.get('officer', '')
+                            elif re.match(r'^各(单位|小组|车组)', text):
+                                _vl = '调度'
+                                _vfg = POLICE_ROLE_FG.get('dispatcher', '')
+                    # 警情密集时上一句会被直接顶掉，留两条：最新大字，前一条小字
+                    _hist = [r for r in (getattr(self, '_police_say', None) or [])
+                             if isinstance(r, tuple) and len(r) == 5]
+                    # 同一句 5 秒内不再重播：引擎确认后下一帧还会命中同一句，
+                    # 只去重「连续相同」挡不住中间插了别句的情况（日志里 1~2 秒重复过两次）
+                    _lk = getattr(self, '_police_last', None)
+                    if _lk is None:
+                        _lk = self._police_last = {}
+                    if _lk.get(text, -1e9) > _now - 5:
+                        self.fresh_police_hud()
+                        continue
+                    _lk[text] = _now
+                    if len(_lk) > 64:
+                        self._police_last = {k: v for k, v in _lk.items() if v > _now - 60}
+                    if _hist and _hist[0][0] == text:
+                        _hist = _hist[1:]
+                    self._police_say = [(text, _now, _en, _vl, _vfg)] + _hist[:1]
+                    self._police_voice = (*police_voice(ev, item), _now)
+                    self._police_en = (_en, _now)
                 self.fresh_police_hud()
                 continue
             bar = self.bars.get(key)
@@ -2352,6 +2647,12 @@ class App:
         head = '警情'
         if tag:
             head += ' · ' + tag
+        major = st.get('majorEvent') or {}
+        if isinstance(major, dict) and str(major.get('label') or '').strip():
+            head += ' · ' + str(major['label']).strip()
+        sus = st.get('suspects') or {}
+        if isinstance(sus, dict) and '多名' in str(sus.get('label') or ''):
+            head += ' · ' + str(sus['label']).strip()
         if units:
             head += ' · %d 个单位' % units
         return head
@@ -2414,8 +2715,21 @@ class App:
             _merged['description'] = ' · '.join(_segs)
             st = dict(st)
             st['appearance'] = _merged
+        # 载具会「退化」：前面报过具体车型（警用车辆 / 深灰色轿车），
+        # 后面一条只带 movementDetail 的播报会让引擎拼出「仍在移动 · 未知车辆」，
+        # 新值直接把旧值顶掉，面板就从已知车型退化成未知。新的说不清就留旧的
+        _mob = st.get('mobility')
+        if isinstance(_mob, dict) and _mob:
+            _nm = str(_mob.get('description') or '')
+            _old = (keep.get('mobility') or (None, 0))[0]
+            _om = str((_old or {}).get('description') or '') if isinstance(_old, dict) else ''
+            if ('未知' in _nm or not _nm) and _om and '未知' not in _om:
+                st = dict(st)
+                st['mobility'] = dict(_old)
+        # majorEvent 必须跟着留：警员阵亡/被击倒往往只播一次，下一条普通对话
+        # 不带这个字段，不留就会被刷没，标题上的红字一闪就消失
         for k in ('appearance', 'appearances', 'clothing', 'mobility', 'location',
-                  'suspects', 'threat'):
+                  'suspects', 'threat', 'majorEvent'):
             if st.get(k):
                 keep[k] = (st[k], now)
         merged = dict(st)
@@ -2445,7 +2759,17 @@ class App:
             text = text or ''
             return text if len(text) <= n else text[:n - 1] + '…'
 
-        lines = [(self.police_head(), 't')]
+        _maj = st.get('majorEvent') if isinstance(st.get('majorEvent'), dict) else {}
+        _hot = 'officer' in str(_maj.get('kind') or '')
+        lines = []
+        icons = []
+
+        def _add(text, kind, icon=''):
+            lines.append((text, kind))
+            # icon 可以是单个名字，也可以是列表：一行里能挂多个（外观 + 载具）
+            icons.append(list(icon) if isinstance(icon, (list, tuple)) else ([icon] if icon else []))
+
+        _add(self.police_head(), 't|#ff6b6b' if _hot else 't', 'reported')
         items = []
         people = st.get('appearances')
         if not isinstance(people, list) or not people:
@@ -2468,13 +2792,30 @@ class App:
         veh = (mob.get('description') or '').strip()
         if not veh:
             veh = ' '.join(x for x in (mob.get('colorKey'), mob.get('vehicleClass'), mob.get('model')) if x)
+        if not veh and mob.get('reportedMode'):
+            # 引擎把游泳/跳伞/空中移动归一到 foot 并保留原档，面板要显示原档
+            veh = {'swimming': '游泳', 'parachute': '跳伞', 'airborne': '空中移动',
+                   'train': '列车'}.get(mob['reportedMode'], mob['reportedMode'])
         if not veh and mob.get('mode') == 'foot':
             veh = '徒步'
+        # 外观（人）和载具挤在同一行，用 U+FFFC 占位让行内排两个图标：
+        # 人这块挂衣服，载具那块挂车/船/飞机/脚。拆成两行会更清楚，但行数一多整个条就散了。
+        # 空项会把分隔符留在行尾（「· 圆领上衣 · |」），先滤掉
+        items = [x for x in items if x]
+        _human = ' · '.join(items)
         if veh:
-            items.append('载具 ' + veh)
+            _line = ('\ufffc' + _human + ' · ' if _human else '') + '\ufffc载具 ' + veh
+            _ilist = (['shirt'] if items else []) + [_mobility_icon(mob)]
+        elif _human:
+            _line = '\ufffc' + _human
+            _ilist = ['shirt']
+        else:
+            _line = ''
+            _ilist = []
         # 外观/身材/着装跟单位、位置同一档小字；只有下面那句"播报"是大字
-        lines.append((clip(' · '.join(items)), 'e'))
+        _add(clip(_line), 'e', _ilist)
         units = []
+        uicons = []
         case_ts = float(getattr(self, '_case_stamp', 0) or 0)
         for dep in (st.get('deployments') or [])[:12]:
             if not isinstance(dep, dict):
@@ -2485,23 +2826,94 @@ class App:
             u = dep.get('label') or POLICE_UNIT_ZH.get(dep.get('unit', ''), dep.get('unit', ''))
             raw = str(dep.get('stage', '') or '')
             stage = POLICE_STAGE_ZH.get(raw) or POLICE_STAGE_ZH.get(raw.replace('_', '')) or ''
-            units.append(('%s %s' % (u, stage)).strip() if stage else str(u).strip())
-        lines.append((clip('单位 ' + ' · '.join(units) if units else ''), 'e'))
+            _utxt = ('%s %s' % (u, stage)).strip() if stage else str(u).strip()
+            # 占位符和图标必须一一对应：认不出类型的单位不加占位，免得后面对齐错位
+            _uic = _unit_icon(u)
+            units.append(('\ufffc' if _uic else '') + _utxt)
+            if _uic:
+                uicons.append(_uic)
+        # 不加「单位」前缀：图标已经说明这是单位，标题行也写了「N 个单位」
+        _add(clip(' · '.join(units)), 'e', uicons)
         tail = []
-        place = ((st.get('location') or {}).get('place') or '').strip()
+        loc = st.get('location') or {}
+        place = (loc.get('place') or '').strip() if isinstance(loc, dict) else ''
         if place:
-            tail.append('最后位置 ' + place)
-        search = ((st.get('search') or {}).get('state') or '')
-        if search:
-            tail.append(POLICE_SEARCH_ZH.get(search, search))
-        threat = ((st.get('threat') or {}).get('label') or '')
+            role = POLICE_LOC_ROLE_ZH.get(str(loc.get('role') or '').strip(), '')
+            # 「路障点」这类地名本身就带着角色名，前缀再拼一遍会成「路障点 路障点」
+            if role and role in place:
+                tail.append(place)
+            else:
+                tail.append((role + ' ' + place) if role else ('最后位置 ' + place))
+        vis = st.get('visual') or {}
+        _mid_icons = []
+        if isinstance(vis, dict) and str(vis.get('state') or '') in POLICE_VISUAL_ZH:
+            _vs = str(vis['state'])  # 值一定在表里；下面还会再过滤一次空文字
+            _vic = POLICE_VISUAL_ICON.get(_vs, '')
+            _vtxt = POLICE_VISUAL_ZH.get(_vs) or _vs
+            tail.append(('\ufffc' if _vic else '') + '视线 ' + _vtxt)
+            _mid_icons.append(_vic)
+        search = str((st.get('search') or {}).get('state') or '').strip()
+        if search and (POLICE_SEARCH_ZH.get(search) or search).strip():
+            _sic = POLICE_SEARCH_ICON.get(search, '')
+            _stxt = POLICE_SEARCH_ZH.get(search) or search
+            tail.append(('\ufffc' if _sic else '') + _stxt)
+            _mid_icons.append(_sic)
+        threat = str((st.get('threat') or {}).get('label') or '')
+        # shots fired 时引擎常常不给 threat（面板那一行整个是空的），
+        # 所以「空值」也要参与升级，否则开了枪还是什么都不显示。
+        if threat in POLICE_THREAT_UPGRADE or not threat:
+            _now = time.monotonic()
+            _said = ''.join(r[0] for r in (getattr(self, '_police_say', None) or [])
+                            if isinstance(r, tuple) and len(r) >= 5 and _now - r[1] <= 12.0)
+            if any(w in _said for w in POLICE_FIRE_WORDS):
+                threat = '确认持械'
+        # 只剩一个 \ufffc 的项（文字为空）会在行尾留下「· ￼」，先清掉
+        tail = [t for t in tail if t.replace('\ufffc', '').strip()]
+        _tline = ' · '.join(tail)
+        _ticons = []
+        # 行首也要留占位符：否则后面的 \ufffc 会把行首图标的槽位吃掉
+        if place:
+            _tline = '\ufffc' + _tline
+        # 行首那根针：兜底出来的「最后位置」用鞋印，事发地/目击点仍是定位针
+        if place:
+            # 专属角色给专属图标；引擎没给 role 时兜底是「最后位置」→ 鞋印
+            _rkey = str(loc.get('role') or '').strip()
+            _ticons.append(POLICE_LOC_ICON.get(_rkey)
+                           or ('footprint' if (not role or role in ('最后位置', '最后目击', '记录目击'))
+                               else 'pin'))
+        _ticons.extend(x for x in _mid_icons if x)
         if threat:
-            tail.append('威胁 ' + str(threat))
-        lines.append((clip(' · '.join(tail)), 'e'))
-        say, say_ts = getattr(self, '_police_say', ('', 0.0))
-        if say and time.monotonic() - say_ts <= 12.0:
-            lines.append((clip(say, 140), 'c'))
-        return [x for x in lines if (x[0] or '').strip()] or [(self.police_head(), 't')]
+            _g = POLICE_THREAT_ICON.get(threat, '')
+            # 有枪图标就不再写「威胁」两个字：图标已经把意思说完了
+            _tline = (_tline + ' · ' if _tline else '') + ('\ufffc' if _g else '威胁 ') + threat
+            if _g:
+                _ticons.append(_g)
+        _add(clip(_tline), 'e', _ticons)
+        # 标题行只挂「警情本身」的图标；视线/搜索的图标已经跟着文字走到位置行
+        _mk = str(((st.get('majorEvent') or {}).get('kind') or ''))
+        icons[0] = [{'officer_injured': 'casualty_injured',
+                     'officer_down': 'casualty_down',
+                     'officer_killed': 'casualty_killed'}.get(_mk, 'reported')]
+        _nowp = time.monotonic()
+        _hist = [r for r in (getattr(self, '_police_say', None) or [])
+                 if isinstance(r, tuple) and len(r) == 5]
+        for _i, (_t, _ts, _en, _vl, _vfg) in enumerate(_hist):
+            if _i == 0:
+                if _vl:
+                    # 说话方只在播报本身还新鲜时跟：上一句的角色别贴到新一句上
+                    _add(clip(_vl + '｜' + _t, 140), 'c|' + _vfg if _vfg else 'c',
+                         [_spk] if (_spk := (POLICE_SPK_ICON.get(_vl)
+                                             or ('spk_officer' if _vl.startswith('警员 ') else ''))) else '')
+                else:
+                    _add(clip(_t, 140), 'c', '')
+                if _en:
+                    _add(clip(_en, 140), 'e', '')
+            # 上一条不显示：面板只留当前这一句
+        _pairs = [(l, i) for l, i in zip(lines, icons) if (l[0] or '').strip()]
+        if not _pairs:
+            _pairs = [((self.police_head(), 't'), 'reported')]
+        self._police_panel_icons = [i for _l, i in _pairs]
+        return [l for l, _i in _pairs]
 
     def police_wanted(self, st=None):
         """还在通缉/追捕/追踪目视丢失阶段就返回 True，面板要一直挂着。"""
@@ -2523,14 +2935,17 @@ class App:
         # 没字的时候（警察不说话）就正常到期收起，不清状态——
         # 否则下一句警情会被当成新案子，旧信息就丢了
         lines = self.police_panel()
+        _icons = list(getattr(self, '_police_panel_icons', None) or [])
+        _icon_map = {i: n for i, n in enumerate(_icons[:len(lines)]) if n}
         now = time.monotonic()
         keep = 6.0 if self.police_wanted() else 12.0
         try:
-            same = [list(x) for x in hud.lines] == [list(x) for x in lines]
+            same = ([list(x) for x in hud.lines] == [list(x) for x in lines]
+                    and dict(getattr(hud, 'line_icons', None) or {}) == _icon_map)
         except Exception:
             same = False
         if not same:
-            hud.set_lines(lines, now + keep)
+            hud.set_lines(lines, now + keep, False, _icon_map)
             self._police_ui_ts = now          # 面板一变就算新推送，重新计时 60 秒
             self._police_stamp = now
         else:
@@ -2793,12 +3208,16 @@ class App:
                 self._police_stale = {}
                 self._police_stale_at = time.monotonic()
                 for _sk in ('appearance', 'appearances', 'threat', 'location', 'clothing', 'mobility',
-                            'deployments', 'units', 'unitStates', 'phases', 'stage', 'search', 'suspects'):
+                            'deployments', 'units', 'unitStates', 'phases', 'stage', 'search', 'suspects',
+                            # majorEvent 是后加的：不清它，60 秒过后引擎再把旧状态带回来，
+                            # 标题上「警员倒地/警员受伤」那行红字就再也下不去了
+                            'majorEvent', 'visual'):
                     _sv = _old_status.get(_sk) if isinstance(_old_status, dict) else None
                     if _sv not in (None, '', [], {}):
                         self._police_stale[_sk] = _police_sig(_sv)
                 self._police_status = None
-                self._police_say = ('', 0.0)
+                self._police_say = []
+                self._police_en = ('', 0.0)
                 self._police_keep = {}
                 self._police_report = ''
                 self._police_ui_ts = 0.0
@@ -2807,6 +3226,9 @@ class App:
                     _hud.hide()
         except Exception as exc:
             log('police expire failed', repr(exc))
+        # 这里原来每 2 秒给面板续命一次（为了治追捕期间的短暂断档），
+        # 副作用是面板会一直挂在屏幕上、60 秒无新情报那条也走不到；
+        # 按用户要求去掉，回到「只有新播报才刷新」的老行为。
         for bar in self.bars.values():
             bar.tick()
 
