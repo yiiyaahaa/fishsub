@@ -609,16 +609,20 @@ class FishSubLauncher : Form
             }
         }
         // 一个总按钮：任一包缺就出现；缺的是「待展开」形态就写「展开」
-        bool anyMissing = false, anyPrepare = false;
+        // 只有「一条都没有」才推整包下载：网盘本来就是四个分包，装一个用一条，
+        // 部分缺的时候按钮该安静待着，想补哪个自己丢 zip 进去（丢了就变「一键解压」）。
+        int missN = 0, okN = 0;
+        bool anyPrepare = false;
         for (int i = 0; i < PACK_KEYS.Length; i++)
         {
             string st2;
             packs.TryGetValue(PACK_KEYS[i], out st2);
-            if (st2 == "ok") continue;
-            anyMissing = true;
+            if (st2 == "ok") { okN++; continue; }
+            missN++;
             if (st2 == "needs-prepare") anyPrepare = true;
         }
-        btnMiss = anyMissing; btnNeedPrepare = anyPrepare;
+        btnMiss = (okN == 0 && missN > 0);
+        btnNeedPrepare = anyPrepare && okN == 0;
         // 缺包的那一条直接禁用，点了也开不出来
         for (int i = 0; i < chkOn.Length; i++)
         {
