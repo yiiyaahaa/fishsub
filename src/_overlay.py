@@ -61,6 +61,59 @@ class WNDCLASSW(ctypes.Structure):
 
 WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, ctypes.c_ssize_t)
 
+# 64 位句柄必须显式声明 restype，否则 ctypes 按 32 位 int 收。
+# 最致命的是 GetModuleHandleW：pythonw 走 ASLR，基址一旦 > 2 GB 就被截成负数，
+# 塞进 WNDCLASSW.hInstance 后 RegisterClassW 拿到的是野指针，
+# 直接 AccessViolation（只在部分启动时炸，所以平时不显）。
+k32 = ctypes.windll.kernel32
+k32.GetModuleHandleW.restype = ctypes.c_void_p
+k32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+user32.RegisterClassW.restype = wt.ATOM
+user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+user32.CreateWindowExW.restype = wt.HWND
+user32.CreateWindowExW.argtypes = [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+                                   ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                   wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID]
+user32.UpdateLayeredWindow.restype = wt.BOOL
+user32.UpdateLayeredWindow.argtypes = [wt.HWND, wt.HDC, ctypes.POINTER(wt.POINT),
+                                       ctypes.POINTER(wt.SIZE), wt.HDC,
+                                       ctypes.POINTER(wt.POINT), wt.COLORREF,
+                                       ctypes.POINTER(BLENDFUNCTION), wt.DWORD]
+gdi32.CreateCompatibleDC.restype = wt.HDC
+gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
+gdi32.CreateCompatibleBitmap.restype = wt.HBITMAP
+gdi32.CreateCompatibleBitmap.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int]
+gdi32.CreateDIBSection.restype = wt.HBITMAP
+gdi32.CreateDIBSection.argtypes = [wt.HDC, ctypes.POINTER(BITMAPINFO), wt.UINT,
+                                   ctypes.POINTER(ctypes.c_void_p), wt.HANDLE, wt.DWORD]
+gdi32.SelectObject.restype = wt.HANDLE
+gdi32.SelectObject.argtypes = [wt.HDC, wt.HANDLE]
+gdi32.DeleteObject.restype = wt.BOOL
+gdi32.DeleteObject.argtypes = [wt.HANDLE]
+# 文本光栅化那几个也得声明：HDC/HFONT 都是 64 位句柄，
+# 不声明 restype/argtypes 时 ctypes 按 32 位 int 传，基址高时直接 OverflowError。
+gdi32.CreateFontW.restype = wt.HFONT
+gdi32.CreateFontW.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                              ctypes.c_int, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD,
+                              wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.LPCWSTR]
+gdi32.CreateCompatibleDC.restype = wt.HDC
+gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
+gdi32.DeleteDC.restype = wt.BOOL
+gdi32.DeleteDC.argtypes = [wt.HDC]
+user32.DrawTextW.restype = ctypes.c_int
+user32.DrawTextW.argtypes = [wt.HDC, wt.LPCWSTR, ctypes.c_int, ctypes.POINTER(wt.RECT), wt.UINT]
+# PatBlt / SetBkMode / SetTextColor / SetTextAlign 都在 gdi32，不在 user32；
+# 和上面一样，HDC 不声明就会按 32 位截断，蒙版画不出来 —— 屏幕上一个字都没有。
+gdi32.PatBlt.restype = wt.BOOL
+gdi32.PatBlt.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                         ctypes.c_int, wt.DWORD]
+gdi32.SetBkMode.restype = ctypes.c_int
+gdi32.SetBkMode.argtypes = [wt.HDC, ctypes.c_int]
+gdi32.SetTextColor.restype = wt.COLORREF
+gdi32.SetTextColor.argtypes = [wt.HDC, wt.COLORREF]
+gdi32.SetTextAlign.restype = wt.UINT
+gdi32.SetTextAlign.argtypes = [wt.HDC, wt.UINT]
+
 
 def _dib(hdc, w, h):
     """建一张 32bpp top-down DIB，返回 (hbitmap, bits_ptr)。"""
@@ -87,7 +140,7 @@ class Overlay:
             self.vx = self.vy = 0
             self.sw = user32.GetSystemMetrics(0)
             self.sh = user32.GetSystemMetrics(1)
-        hinst = ctypes.windll.kernel32.GetModuleHandleW(None)
+        hinst = k32.GetModuleHandleW(None)
         user32.DefWindowProcW.restype = ctypes.c_ssize_t
         user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, ctypes.c_ssize_t]
         self._proc = WNDPROC(lambda h, m, w, l: user32.DefWindowProcW(h, m, w, l))
