@@ -6,10 +6,10 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKIP_DIRS = {'__pycache__', '.prepare-', '_incoming', 'libs_224', 'gamesub_224'}
-SKIP_NAMES = {'stop.flag', 'config.json', 'fishsub.log', 'launcher.log', 'engine.err', 'pack_zip.py'}
+SKIP_NAMES = {'stop.flag', 'config.json', 'fishsub.log', 'launcher.log', 'engine.err', 'pack_zip.py',
+              '_readme_head.md', '_readme_new.md', '_usage.txt', '_usage_new.txt', 'split_packs.py',
+              '_bili_pin.txt', 'crash.log', 'overlay_err.log'}
 SKIP_EXT = ('.pyc', '.log', '.tmp')
-# 别用 '_rel' 这种宽前缀：scipy/stats/_relative_risk.py 会被一起排掉，
-# 引擎每次启动都 ModuleNotFoundError，字幕进程就变成「反复重启」。
 SKIP_PREFIX = ('.bak', '_release_body', '_relnotes', '_rel_tmp', 'libs_', 'gamesub_')
 DB_EXT = ('.sqlite', '.sqlite3', '.db', '.index.json', '.npy', '.bin', '.zst', '.zlib')
 
@@ -20,21 +20,25 @@ def wanted(path, name):
     if name.lower().endswith(SKIP_EXT) or name.lower().endswith('.zip'):
         return False
     rel = os.path.relpath(path, HERE).replace('\\', '/')
-    # GameSub 里只带两份清单：资源库本体、用户丢进去的 zip 一律不进发布包
-    if rel == 'GameSub/resources.json' or rel == 'GameSub/resources.available.json':
-        return True
     if rel.startswith('GameSub/'):
         return False
     return True
 
 
 def main():
-    out = sys.argv[1] if len(sys.argv) > 1 else 'FishSub-v1.7.4-win64.zip'
+    out = sys.argv[1] if len(sys.argv) > 1 else 'FishSub-win64.zip'
     tmp = out + '.tmp'
     n = 0
     with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        # GameSub 一定要在包里：空目录也写条目，两份清单在就一起带上
+        z.writestr('GameSub/', '')
+        for f in ('resources.json', 'resources.available.json'):
+            fp = os.path.join(HERE, 'GameSub', f)
+            if os.path.exists(fp):
+                z.write(fp, 'GameSub/' + f)
+                n += 1
         for root, dirs, files in os.walk(HERE):
-            dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS and d != 'GameSub']
             for f in files:
                 p = os.path.join(root, f)
                 if not wanted(p, f):
