@@ -229,33 +229,22 @@
 - 直连 GitHub 不通时会自动尝试公共镜像。
 - 只想先试听感：装 music 或 radio（60–70 MB）就够；police 最大，建议单独放最后下。
 
-### 警情包（Police）手动安装
+### 警情包（Police）
 
-上游的警情包是**便携压缩形态**：解压出来是 `GameSub\.distribution\` 加一个 `prepare-needed.txt`，
-还要再展开一次才会变成能读的 `unified.tracks.sqlite`。这一步启动器会自动做，不用你跑命令。
+现在有两种来源，都是**解压即用的成品形态**，装完不用再等展开：
 
-**最省事的方式（1.6.3 起）**：上游 ZIP 不用解压，直接把 `LocalizationPlus-Database-Police-*.zip`
-丢进启动器目录下的 `GameSub` 文件夹，回启动器点【一键解压】——解压、展开、删 zip 一气做完。
+**① 网盘四份分包（12.8，推荐）** —— `LocalizationPlus-Database-Police-2026.12.8.zip`
 
-要手动来就照这个顺序：
+丢进 `GameSub`，点【一键解压】。解完 `GameSub\police\2026.12.8-communications\` 里直接就是能读的 `unified.tracks.sqlite`、`police-metadata.sqlite` 这些。
 
-1. 上游下载 `LocalizationPlus-Database-Police-*.zip`（约 2 GB）
-   <https://github.com/liusihang/Veyra-LocalizationPlus/releases>
-2. 解压，得到一个 `GameSub` 文件夹（里面是 `.distribution\` 和 `prepare-needed.txt`）
-3. 把 `GameSub` 整个放进启动器目录（和 `FishSub启动器.exe` 同一层）；
-   已有 `GameSub` 就「合并/覆盖」。多套了一层 `GameSub\GameSub` 也不要紧，启动时会自动提上来
-4. 打开启动器，警情那一行显示红色 `✗`
-5. **不用点任何按钮**：1.6.7 起检测到「装了但没展开」会自动展开，2.5 秒内开始；
-   要是没动静，点它右边的【展开】。第一次 1~3 分钟（2 GB → 5 GB），进度看状态栏，期间别关窗口
-6. 变成绿色 ✓ 就成了，进游戏有警情字幕
+**② 上游两卷整包（2.2.5.2）** —— `Veyra-LocalizationPlus-2.2.5.2-Full-Subtitles.zip.001` + `.002`
 
-**展开完成的判据**：`GameSub\police` 从约 2 GB 变成约 5 GB，里面出现
-`unified.tracks.sqlite`、`unified.postings.packed.npy` 这些文件。
-`.distribution` 是以点开头的隐藏目录，资源管理器默认不显示
-（查看 → 显示 → 隐藏的项目）。
+两卷原样丢进 `GameSub`，启动器会按序拼成整包再解，同一次点击把四套库都装好。
 
-> 也可以完全不管手动：启动器里点【下载】，它自己下完再自己展开。
+> 2026.12.7 那版是「便携压缩形态」：解压出来只有 `GameSub\.distribution\` 加 `prepare-needed.txt`，还得再展开 1~3 分钟才能变成能读的 sqlite。1.6.7 起启动器仍然认这种形态、会自动展开（不用你点），但旧库基本被 12.8 取代了，没必要特意去下。
+> 判断是不是旧形态：`GameSub\police` 里如果只有一个 `.distribution` 目录和 `prepare-needed.txt`，就是旧形态；展开完会变成约 5 GB、里面出现 `unified.tracks.sqlite`、`unified.postings.packed.npy`。`.distribution` 是以点开头的隐藏目录，资源管理器默认不显示（查看 → 显示 → 隐藏的项目）。
 
+> 不想手动也行：启动器右下角点【下载资源包】，自己下完、自己解压。
 
 ## 目录结构
 
