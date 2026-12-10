@@ -29,12 +29,19 @@ def write_available(conf, oks):
 
 
 def _has_distribution(rid):
-    """上游便携包没展开时不叫缺，叫「装好了但还没 prepare」。"""
+    """上游便携包没展开时不叫缺，叫「装好了但还没 prepare」。
+    2.2.5 起警情库有版本子目录（.distribution/police/2026.12.8-communications/），
+    只要 police 下有任何层级内容就算「待展开」。"""
     prefix = {'police_unified': 'police', 'npc': 'npc'}.get(rid)
     if not prefix:
         return False
     d = os.path.join(GS, '.distribution', prefix)
-    return os.path.isdir(d) and any(os.scandir(d))
+    if not os.path.isdir(d):
+        return False
+    for dirpath, _dirs, files in os.walk(d):
+        if files:
+            return True
+    return False
 
 def _flatten():
     """有人把上游包解成了 GameSub\\GameSub\\...，多一层就什么都不认。
