@@ -72,24 +72,60 @@ def _flatten():
     shutil.rmtree(inner, ignore_errors=True)
 
 
-def _load_conf():
-    """上游便携包只在 .distribution 里带一份 resources.json。
-    手动解压的人根目录没有这份，借 .distribution 的用，别当成「包坏了」。"""
+def _load_confs():
+    """根目录和 .distribution 各有一份 resources.json，内容跟着库版本走。
+    上游便携包里只有 .distribution 那份；换了库版本（12.7 换 12.8）时两份会对不上，
+    所以两份都读，后面挑「缺得最少」的那份用。"""
+    out = []
     for p in (os.path.join(GS, 'resources.json'),
               os.path.join(GS, '.distribution', 'resources.json')):
         try:
-            return json.load(io.open(p, encoding='utf-8'))
+            conf = json.load(io.open(p, encoding='utf-8'))
         except Exception:                          # noqa: BLE001
             continue
-    return None
+        if isinstance(conf, dict) and conf.get('resources'):
+            out.append((p, conf))
+    return out
+
+
+def _need_list(r):
+    need = []
+    for f in FIELDS:
+        v = r.get(f)
+        if isinstance(v, str) and v:
+            need.append(v)
+    subs = r.get('subtitles') or {}
+    if isinstance(subs, dict):
+        for v in subs.values():
+            if isinstance(v, str) and v:
+                need.append(v)
+                break
+    return need
+
+
+def _count_missing(conf):
+    miss = 0
+    for r in conf.get('resources') or []:
+        for p in _need_list(r):
+            if not os.path.exists(os.path.join(GS, p.replace('/', os.sep))):
+                miss += 1
+    return miss
 
 
 def main():
     _flatten()
-    conf = _load_conf()
-    if conf is None:
+    confs = _load_confs()
+    if not confs:
         sys.stdout.write('error=GameSub/resources.json 与 .distribution/resources.json 都读不到\n')
         return 1
+    # 挑最贴近磁盘的那份：换了库版本之后，根目录那份可能还是上一个库的
+    conf_path, conf = min(confs, key=lambda it: _count_missing(it[1]))
+    root_conf = os.path.join(GS, 'resources.json')
+    if os.path.abspath(conf_path) != os.path.abspath(root_conf):
+        try:
+            shutil.copyfile(conf_path, root_conf)
+        except OSError:
+            pass
     out = []
     oks = {}
     for r in conf.get('resources') or []:
