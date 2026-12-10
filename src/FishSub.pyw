@@ -293,7 +293,7 @@ def music_key_map():
 DEFAULTS = dict(
     device='auto', auto_device=True, hold=2.4, font='Microsoft YaHei', color='#ffffff',
     size=26, visible=True, offset_ms=0, music=True, caption=True, status=False,
-    game_only=True, game_process='larp,game_scarlett_master', align='right',
+    game_only=True, game_process='larp,larpcity,vodka,lvegas,moxya,gta6,scarlett,scarlettx,xvalkyrie,victory,darner,arclab,game_scarlett_master', align='right',
     last_station='',
     bars={k: dict(x=0, y=0, w=BAR_WIDTH[k], scale=1.0, lines=BAR_LINES[k],
                    on=True, placed=False, color='',
@@ -474,6 +474,21 @@ def front_exe():
         return ''
 
 
+def front_title():
+    """前台窗口标题。兼容层分支（vodka / larpcity）自带启动器时，进程名不一定对得上，
+    标题里通常带着项目名，用它兜一层。"""
+    try:
+        u = ctypes.windll.user32
+        hwnd = u.GetForegroundWindow()
+        if not hwnd:
+            return ''
+        buf = ctypes.create_unicode_buffer(512)
+        u.GetWindowTextW(hwnd, buf, 512)
+        return buf.value or ''
+    except Exception:
+        return ''
+
+
 STOP_FLAG = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'stop.flag')
 _FE = {'t': 0.0, 'ok': True, 'name': '', 'seen': 0.0}
 
@@ -493,6 +508,13 @@ def in_game():
         _FE['name'] = front_exe()
         games = [x.strip().lower() for x in str(conf.get('game_process', '')).split(',') if x.strip()]
         _FE['ok'] = bool(_FE['name']) and any(g in _FE['name'] for g in games)
+        if not _FE['ok'] and _FE['name']:
+            # 兼容层分支（vodka / larpcity / lvegas / moxya …）自带启动器，前台可能是
+            # 启动器进程，名字对不上就再看一眼窗口标题：标题带名单里的词，
+            # 或带 GTA 相关的项目名，都算在游戏里。
+            ttl = front_title().lower()
+            _FE['ok'] = any(g in ttl for g in games) or any(
+                k in ttl for k in ('gta', 'vice', 'scarlett', 'vodka', 'larp', 'victory'))
         if _FE['ok']:
             _FE['seen'] = now
     if _FE['ok']:
