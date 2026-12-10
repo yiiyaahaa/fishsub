@@ -213,7 +213,7 @@
 
 ## 资源包
 
-字幕数据来自上游 [Veyra-LocalizationPlus](https://github.com/liusihang/Veyra-LocalizationPlus/releases) 的四套库：
+字幕数据来自上游 [Veyra-LocalizationPlus](https://github.com/liusihang/Veyra-LocalizationPlus/releases) 的完整字幕库（上游发的是两卷 `.001`/`.002`，我这边拆成四份方便按需下）：
 
 | 包 | 内容 | 体积 |
 |---|---|---|
