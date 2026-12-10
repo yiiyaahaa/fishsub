@@ -943,9 +943,11 @@ class Engine:
             return dev
         return 'loopback:0'
 
-    def _config(self):
+    def _config(self, channels=1):
+        # 立体声才能让引擎用左右电平差判「这是不是车里的音源」（2.2.5 的离车过滤）。
         payload = dict(
-            protocol=2, sample_rate=SR, channels=1, channel_mask=4,
+            protocol=2, sample_rate=SR, channels=int(channels),
+            channel_mask=(3 if int(channels) > 1 else 4),
             sample_format='f32le', offset_ms=int(conf.get('offset_ms', 0)),
             npc_mode='precision', npc_mode_revision=0,
             caption_size=1, caption_position=1,
@@ -993,7 +995,8 @@ class Engine:
                               input_device_index=info['index'],
                               frames_per_buffer=block)
             self.stream = stream
-            self._config()
+            self.audio_ch = 2 if channels > 1 else 1
+            self._config(self.audio_ch)
             opened = time.monotonic()
             peak = 0.0
             while self.alive and (my is None or self.gen == my):
@@ -1022,8 +1025,13 @@ class Engine:
                                          daemon=True).start()
                         return
                 if channels > 1 and y.size % channels == 0:
-                    y = y.reshape(-1, channels).mean(axis=1)
-                y = resample(y, rate, SR)
+                    y = y.reshape(-1, channels)[:, :2]
+                    if y.shape[1] == 1:
+                        y = np.repeat(y, 2, axis=1)
+                    y = np.stack([resample(y[:, 0], rate, SR),
+                                  resample(y[:, 1], rate, SR)], axis=1).ravel()
+                else:
+                    y = resample(y, rate, SR)
                 if y.size == 0 or not np.isfinite(y).all():
                     continue
                 self._send(F_AUDIO,
@@ -1066,6 +1074,56 @@ SAMPLE = {
                   ('最后位置 墨水人鱼 · 威胁 可能携带武器', 'e'),
                   ('调度中心，各单位正在部署路障。', 'c')],
 }
+
+
+def _resolve_overlap(items):
+    """歌词条与别的字幕条压在一起时，把歌词整块往上让。
+
+    对白、路人、电台这些是「谁在说话」的主信息，位置不该被歌词挤走；
+    歌词本来就是配菜，撞上了往上挪一格更符合观看习惯。
+    只挪这一次的绘制矩形，不写回 config —— 换下一句、条不撞了，它自己回原位。
+    """
+    if len(items) < 2:
+        return items
+    by = {}
+    for it in items:
+        k = it.get('key')
+        if k:
+            by[k] = it
+    mus = by.get('music')
+    if mus is None:
+        return items
+
+    def box(it):
+        r = it.get('rect') or (0, 0, 0, 0)
+        return r[0], r[1], r[0] + r[2], r[1] + r[3]
+
+    mx0, my0, mx1, my1 = box(mus)
+    if mx1 <= mx0 or my1 <= my0:
+        return items
+    # 歌词条整块的高度（含底板留白），让路时整块一起挪
+    h = my1 - my0
+    ny = my0
+    for k, other in by.items():
+        if k == 'music':
+            continue
+        ox0, oy0, ox1, oy1 = box(other)
+        if ox1 <= ox0 or oy1 <= oy0:
+            continue
+        if mx0 < ox1 and ox0 < mx1 and my0 < oy1 and oy0 < my1:
+            # 挪到这条的上方：底边离它的顶边留 10px
+            ny = min(ny, oy0 - 10 - h)
+    if ny == my0:
+        return items
+    ny = max(0, ny)
+    out = []
+    for it in items:
+        if it is mus:
+            r = it['rect']
+            out.append(dict(it, rect=(r[0], ny, r[2], r[3])))
+        else:
+            out.append(it)
+    return out
 
 
 class Bar:
@@ -1164,20 +1222,37 @@ class Bar:
             # 默认位置按主屏算（多屏时虚拟桌面横跨两块，居中会落到中间缝上）
             self.place_default(self.root.winfo_screenwidth(), self.root.winfo_screenheight())
             self.cfg['placed'] = True
-        x = int(self.cfg.get('x', 0))
+        # 归一化坐标：cfg 里存的是相对主屏的比例（xr/yr），换分辨率或换屏时
+        # 按新屏幕尺寸还原，不会再出现「4K 上摆好、切 1080p 全跑到左上角」。
+        # 老配置没有 xr/yr，就在这一次按当前屏幕反算出来并落盘（一次性迁移）。
+        _migrated = False
+        _sw0 = max(1, int(self.root.winfo_screenwidth()))
+        _sh0 = max(1, int(self.root.winfo_screenheight()))
+        if self.cfg.get('norm') and 'xr' in self.cfg and 'yr' in self.cfg:
+            x = int(round(float(self.cfg['xr']) * _sw0))
+            _y_in = int(round(float(self.cfg['yr']) * _sh0))
+        else:
+            x = int(self.cfg.get('x', 0))
+            _y_in = int(self.cfg['y'])
+            self.cfg['xr'] = x / float(_sw0)
+            self.cfg['yr'] = _y_in / float(_sh0)
+            self.cfg['norm'] = 1
+            _migrated = True
         # 已迁移（tight）：cfg['x'] 就是收紧窗口的左边，夹到屏幕内即可；
         # 未迁移：按老口径当「整条左边界」处理
         _lim = self.full_w
         x = min(max(vx, x), max(vx, vx + sw - _lim))
         self.cfg['x'] = x
+        self.cfg['xr'] = x / float(_sw0)
         # 不做吸附：拖到哪儿就放哪儿，只保证整条留在屏幕内。
         # （以前一旦压到下边缘 8px 内就被钉死在底部，拖到"快贴底"也会被吸下去。）
-        _y = int(self.cfg['y'])
+        _y = int(_y_in)
         # 只做「别整条掉出屏幕」的最低限度夹取：顶边只要还在屏幕里就原样保留，
         # 不按高度反推位置（按高度夹会让重进设置时整条上下跳一截）。
         y = max(vy, min(_y, vy + sh - 40))
         if int(self.cfg['y']) != y:
             self.cfg['y'] = y
+        self.cfg['yr'] = y / float(_sh0)
         # 窗口比整条窄时，按对齐方式把窗口贴到对应那一侧（跟 on_release 的反算互为逆）
         _wx = x
         if self.full_w > self.w:
@@ -1209,7 +1284,14 @@ class Bar:
             self.bind_drag()
             self.show_sample()
         log('layout', self.key, '%dx%d+%d+%d' % (self.w, self.h, x, y),
-            'px=%d lines=%d scale=%.2f' % (px, lines, float(self.cfg['scale'])))
+            'px=%d lines=%d scale=%.2f%s' % (px, lines, float(self.cfg['scale']),
+                                             ' norm' if _migrated else ''))
+        if _migrated:
+            # 一次性迁移：把算出来的 xr/yr 落盘，下次启动就按屏幕尺寸还原
+            try:
+                save_conf(conf)
+            except Exception:
+                pass
 
     def texts_now(self):
         return [t for t, _ in (self.lines or []) if t]
@@ -1522,13 +1604,14 @@ class Bar:
         for it in items:
             _bottom = max(_bottom, int(it['y']) + int(it['lineH']))
         rect_h = int(max(self.h, _bottom))
-        self._ov_item = {'rect': (bx, int(y), need, rect_h),
+        self._ov_item = {'key': self.key, 'rect': (bx, int(y), need, rect_h),
                          'plate': (12, 18, 28, 0), 'lines': items}
         OVERLAY.render_all(self.parent_items())
 
     def parent_items(self):
-        return [b._ov_item for b in BARS.values()
-                if getattr(b, '_ov_item', None) and b.cfg.get('on', True)]
+        items = [b._ov_item for b in BARS.values()
+                 if getattr(b, '_ov_item', None) and b.cfg.get('on', True)]
+        return _resolve_overlap(items)
 
     def _ov_hide(self):
         self._shown = False
@@ -1672,6 +1755,14 @@ class Bar:
                 _cx = _wx - (self.full_w - self.w) // 2
         self.cfg['x'] = max(0, int(_cx))
         self.cfg['y'] = max(0, int(self.win.winfo_y()))
+        try:
+            _sw0 = max(1, int(self.root.winfo_screenwidth()))
+            _sh0 = max(1, int(self.root.winfo_screenheight()))
+            self.cfg['xr'] = self.cfg['x'] / float(_sw0)
+            self.cfg['yr'] = self.cfg['y'] / float(_sh0)
+            self.cfg['norm'] = 1
+        except Exception:
+            pass
         self.cfg['h'] = int(self.win.winfo_height())
         # 拖动只改位置：不把窗口宽度写回 cfg['w']。
         # 写回去会两头坏：存收紧后的宽度 → 越拖越窄；存整条设计宽度 → 和 x 的参照系
