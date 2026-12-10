@@ -284,7 +284,10 @@ def prepare(root):
         plain(dst.parent, directory=True)
         try:
             verify(dst, spec)
-        except FileNotFoundError:
+        except (FileNotFoundError, ValueError):
+            # 缺了、或者内容跟 recipe 对不上（换过库版本）都当“要重建”，
+            # 不能直接抛：用户把旧包的 .distribution 解压进来时，根目录的
+            # resources.json 还是新库那份，一校验就炸，整个展开就废了。
             continue
         existing.add(name)
 
