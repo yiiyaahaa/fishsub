@@ -220,10 +220,12 @@ def restore_postings(payload, scratch, prefix, spec):
     del packed
 
 
-def restore_sqlite(payload, scratch, name, spec):
+def restore_zst(payload, scratch, name, spec):
+    """把 .distribution 下的 <name>.zst 解成 <name>。
+    version 2 里 sqlite 和 dct.packets.bin 都是这个形态（spec 带 file/blob 两份尺寸）。"""
     import zstandard
-    plain(payload / 'police', directory=True)
-    (scratch / 'police').mkdir(parents=True, exist_ok=True)
+    dst = scratch / name
+    dst.parent.mkdir(parents=True, exist_ok=True)
     source = payload / (name + '.zst')
     verify(source, spec['blob'])
     remaining = int(spec['file']['bytes'])
@@ -234,10 +236,10 @@ def restore_sqlite(payload, scratch, name, spec):
                 break
             remaining -= len(chunk)
             if remaining < 0:
-                raise ValueError('SQLite 解压后比预期大：%s' % name)
+                raise ValueError('解压后比预期大：%s' % name)
             out.write(chunk)
     if remaining:
-        raise ValueError('SQLite 解压后比预期小：%s' % name)
+        raise ValueError('解压后比预期小：%s' % name)
 
 
 def prepare(root):
@@ -250,10 +252,16 @@ def prepare(root):
     if token(raw) != request:
         raise ValueError('recipe.json 与 prepare-needed.txt 不匹配')
     recipe = json.loads(raw)
-    if (recipe.get('version') != 1 or recipe.get('block_tracks') != BLOCK_TRACKS
+    def _safe(rel):
+        # 上游 2.2.5 起把警情库放进版本子目录（police/2026.12.8-communications/unified.…），
+        # 不再能按固定白名单校验；改成「必须落在 police/ 或 npc/ 下、且不含 ..」。
+        rel = str(rel).replace('\\', '/')
+        return ('..' not in rel) and rel.startswith(('police/', 'npc/'))
+
+    if (recipe.get('version') not in (1, 2) or recipe.get('block_tracks') != BLOCK_TRACKS
             or not recipe.get('postings')
-            or set(recipe['postings']) - set(PREFIXES)
-            or set(recipe.get('sqlite') or {}) - set(SQLITE_FILES)):
+            or not all(_safe(p) for p in recipe['postings'])
+            or not all(_safe(n) for n in (recipe.get('sqlite') or {}))):
         raise ValueError('不支持的资源清单版本')
 
     outputs = {}
@@ -263,6 +271,11 @@ def prepare(root):
         outputs.update({prefix + name: spec for name, spec in entry['files'].items()})
     for name, entry in (recipe.get('sqlite') or {}).items():
         outputs[name] = entry['file']
+    # version 2 新增：zstd 里是大的明文包（dct.packets.bin），direct 是随包直给的明文
+    for name, entry in (recipe.get('zstd') or {}).items():
+        outputs[name] = entry['file']
+    for name, entry in (recipe.get('direct') or {}).items():
+        outputs[name] = entry
     outputs[RESOURCE_MANIFEST] = recipe['manifest']
 
     existing = set()
@@ -290,7 +303,11 @@ def prepare(root):
             for name, spec in (recipe.get('sqlite') or {}).items():
                 if name not in existing:
                     log('  解压 %s' % name)
-                    restore_sqlite(payload, scratch, name, spec)
+                    restore_zst(payload, scratch, name, spec)
+            for name, spec in (recipe.get('zstd') or {}).items():
+                if name not in existing:
+                    log('  解压 %s' % name)
+                    restore_zst(payload, scratch, name, spec)
             if RESOURCE_MANIFEST not in existing:
                 shutil.copyfile(plain(payload / RESOURCE_MANIFEST), scratch / RESOURCE_MANIFEST)
             for name, spec in outputs.items():
