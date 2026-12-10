@@ -4,7 +4,7 @@ GTA6（Veyra 本地化版）中文字幕工具：
 电台对白 / 歌词 / 路人闲聊 / 警情通报 / 电台名，五类字幕实时显示在游戏画面上。
 不装模组、不动游戏文件、不改存档，只靠系统回环录音识别，不影响联机。
 
-当前版本：v1.7.6
+当前版本：v1.7.7
 
 ------------------------------------------------
 一、开始之前
@@ -38,8 +38,9 @@ GTA6（Veyra 本地化版）中文字幕工具：
     LocalizationPlus-Database-NPC-2026.12.8.zip       路人，约 80 MB
     LocalizationPlus-Database-Police-2026.12.8.zip    警情，约 3.2 GB
 
-这四份里**警情包是成品形态**（解压即用，不用再展开）；
-上游那份 2.0 GB 的警情包是压缩形态，还要多一步展开。两种都能用，按需选。
+这四份都是**成品形态**，解压即用、不用再展开。
+上游现在发的是两卷整包（`Veyra-LocalizationPlus-2.2.5.2-Full-Subtitles.zip.001/.002`，合并 2.2 GB），
+内容一样；两卷原样丢进 GameSub，启动器会自己按序拼回整包再解。
 
 【最省事的装法】
 把上游下的 zip 直接丢进 GameSub 文件夹（不用解压），回到启动器：
@@ -49,21 +50,23 @@ GTA6（Veyra 本地化版）中文字幕工具：
 
 上游的包里四个文件名长这样（年份和日期会变，认名字前半段就行）：
 
-    LocalizationPlus-Database-Police-*.zip             警情，约 2.0 GB（压缩形态）
-    LocalizationPlus-Database-NPC-*.zip                路人，约 170 MB
-    LocalizationPlus-Database-Music-*.zip              歌词，约 70 MB
-    LocalizationPlus-Database-Radio-*.zip              电台，约 60 MB
+    LocalizationPlus-Database-Police-*.zip             警情，约 3.2 GB（成品）
+    LocalizationPlus-Database-NPC-*.zip                路人，约 80 MB
+    LocalizationPlus-Database-Music-*.zip              歌词，约 49 MB
+    LocalizationPlus-Database-Radio-*.zip              电台，约 35 MB
 
 丢进 GameSub 的根目录（别放进 radio\ 或 police\ 里）。
 启动器扫的是「GameSub 下所有 .zip」，名字不用改、也不用重命名；
 唯一会跳过的是你自己的 FishSub-vX-win64.zip，别把它丢进去。
 
-上游的警情包（Police，2 GB）会多一步「展开」：解压 10 秒、展开 40 秒左右，
-状态栏有进度，期间别关窗口。
+警情包解压要一会儿（3.2 GB，约 10 秒解压 + 20~40 秒落盘），状态栏有进度，期间别关窗口。
+2026.12.8 这版是成品形态，解完直接能用；只有 12.7 那种旧形态才需要再「展开」1~3 分钟，
+启动器会自动做，不用你点。
 
 【用启动器自己下】
-资源那一行显示 ✗ 时，右边有【下载】：点了它自己去上游取最新包，
-边下边显示百分比，下完自动解压 + 展开，全程不用你动手。
+四个包一个都没有时，右下角会出现【下载资源包】：点了它自己去上游取两卷整包，
+边下边显示百分比，下完自动拼、自动解压，全程不用你动手。
+只装了其中几个的话不会有这个按钮（装一个用一条，想补哪个就自己丢 zip 进去）。
 
 【手动解压也行】
 上游 zip 里本身就是 GameSub\radio、GameSub\.distribution\police 这种结构，
@@ -72,9 +75,7 @@ GTA6（Veyra 本地化版）中文字幕工具：
 
 【面板上的符号】
   ✓        这个包齐了，对应字幕可用
-  ✗        缺包
-  ✗ 待展开  police 还是压缩形态（.distribution 里只有 .zst）
-           一般不用管，第一次检查完会自动展开；没动静就点右边【展开】
+  ✗        缺包（想补就丢 zip 进 GameSub，或者点【下载资源包】）
 
 ------------------------------------------------
 四、第一次用，先把字幕摆好
@@ -153,7 +154,7 @@ GTA6（Veyra 本地化版）中文字幕工具：
 ------------------------------------------------
     FishSub启动器.exe     启动器（C# 编译）
     FishSub.pyw           主程序：抓音频、跑识别、摆字幕条
-    _overlay.py           全屏叠字绘制（Direct2D 分层窗口）
+    _overlay.py           全屏叠字绘制（GDI 光栅化 + 分层窗口）
     _conf.py              配置读写
     _packs.py             资源自检（认 .distribution 便携形态）
     _prepare.py           把便携包展开成可用库
@@ -187,7 +188,7 @@ xvalkyrie / victory / darner / arclab / game_scarlett_master
 ------------------------------------------------
 更新程序：下新包，解压覆盖到旧目录。GameSub\ 里已经装好的库不会丢。
 
-更新资源包：优先用【一键解压】或【下载】，别手动搬目录。
+更新资源包：优先用【一键解压】（把新 zip 丢进 GameSub）或【下载资源包】，别手动搬目录。
 
 想回退旧版本：GitHub Releases 里每个版本都挂着 zip，随时下。
 
