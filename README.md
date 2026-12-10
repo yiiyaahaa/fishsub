@@ -45,6 +45,15 @@
 
 ## 更新记录
 
+### v1.7.6
+
+叠字层认游戏的名单扩到 13 个，第三方兼容层分支（VODKA / LarpCity / LVEGAS / moxya …）
+不会再出现「游戏里一条字幕都没有」。
+
+- 默认名单：`larp larpcity vodka lvegas moxya gta6 scarlett scarlettx xvalkyrie victory darner arclab game_scarlett_master`
+- 进程名对不上时再看前台窗口标题，带 `GTA` / `Vice` / `Scarlett` / `VODKA` / `LARP` / `VIctory` 也算在游戏里
+- 还认不出就改 `config.json` 的 `game_process`，把日志里 `hide ... not in game <名字>` 那个名字加上
+
 ### v1.7.5
 
 **换回 1.7.1 那套引擎**：上游 2.2.5.2 把警情识别整个重写了（`police_sequence.py` 290 → 463 行），
