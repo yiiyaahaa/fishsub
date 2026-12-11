@@ -561,6 +561,20 @@ def front_exe():
         return ''
 
 
+def front_pid():
+    """当前前台窗口的进程 pid（拿不到返回 0）。"""
+    try:
+        u = ctypes.windll.user32
+        hwnd = u.GetForegroundWindow()
+        if not hwnd:
+            return 0
+        pid = ctypes.c_ulong(0)
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:
+        return 0
+
+
 def front_title():
     """前台窗口标题。兼容层分支（vodka / larpcity）自带启动器时，进程名不一定对得上，
     标题里通常带着项目名，用它兜一层。"""
@@ -576,8 +590,28 @@ def front_title():
         return ''
 
 
+def focus_game():
+    """把焦点还给上次判定「在游戏里」的那个窗口。
+
+    Ctrl+F1 的布局遮罩是全屏 topmost，关掉它时 Windows 会把激活权交给 z 序里的
+    下一个 topmost 窗口 —— 也就是常驻置顶的启动器。焦点落到启动器上，in_game()
+    就判 False，五条字幕同一秒全收（日志里那串 hide … not in game fishsub启动器.exe）。
+    """
+    hwnd = int(_FE.get('hwnd') or 0)
+    if not hwnd:
+        return False
+    try:
+        u = ctypes.windll.user32
+        if not u.IsWindow(ctypes.c_void_p(hwnd)):
+            return False
+        u.SetForegroundWindow(ctypes.c_void_p(hwnd))
+        return True
+    except Exception:
+        return False
+
+
 STOP_FLAG = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'stop.flag')
-_FE = {'t': 0.0, 'ok': True, 'name': '', 'seen': 0.0}
+_FE = {'t': 0.0, 'ok': True, 'name': '', 'seen': 0.0, 'hwnd': 0}
 
 
 # 浏览器 / 聊天 / 编辑器：标题里写着 GTA、连麦聊天时也常见，
@@ -591,6 +625,10 @@ _UI_PROCESS = frozenset((
     'explorer.exe', 'code.exe', 'code - insiders.exe', 'windowsterminal.exe',
     'powershell.exe', 'pwsh.exe', 'cmd.exe', 'notepad.exe',
 ))
+
+# 自家窗口：启动器面板 / 布局遮罩 / 字幕层。它们抢到前台不代表玩家离开了游戏。
+_SELF_PROCESS = frozenset(('fishsub启动器.exe',))
+_SELF_TITLE = 'fishsub 启动器'
 
 
 _GAME_TITLE_RE = re.compile(
@@ -636,15 +674,31 @@ def in_game():
         _FE['t'] = now
         _FE['name'] = front_exe()
         games = [x.strip().lower() for x in str(conf.get('game_process', '')).split(',') if x.strip()]
-        _FE['ok'] = bool(_FE['name']) and any(g in _FE['name'] for g in games)
-        if not _FE['ok'] and _FE['name'] and _FE['name'] not in _UI_PROCESS:
-            # 兼容层分支（vodka / larpcity / lvegas / moxya …）自带启动器，前台可能是
-            # 启动器进程，名字对不上就再看一眼窗口标题：标题带名单里的词，
-            # 或带 GTA 相关的项目名，都算在游戏里。
-            ttl = front_title()
-            _FE['ok'] = _game_title_hit(ttl, games)
-        if _FE['ok']:
-            _FE['seen'] = now
+        ttl = front_title()
+        # 前台是自家窗口时，保留上一次的判定：Ctrl+F1 关掉布局面板后焦点会落到
+        # 置顶的启动器上，以前这里一律判 False —— 五条字幕同一秒全 hide，而且
+        # 只要启动器还压在前面就一直不回来（日志：hide … not in game fishsub启动器.exe）。
+        # 切窗空窗（GetForegroundWindow 瞬时返回 0）也不收：日志 10:46:08 那次五条
+        # 同时 hide、打印的前台却是启动器，上一轮探测抓到的多半就是空窗。
+        mine = (not _FE['name']
+                or front_pid() == os.getpid()
+                or _FE['name'] in _SELF_PROCESS
+                or (ttl or '').strip().lower().startswith(_SELF_TITLE))
+        if mine:
+            if _FE['ok']:
+                _FE['seen'] = now
+        else:
+            _FE['ok'] = bool(_FE['name']) and any(g in _FE['name'] for g in games)
+            if not _FE['ok'] and _FE['name'] and _FE['name'] not in _UI_PROCESS:
+                # 兼容层分支（vodka / larpcity / lvegas / moxya …）自带启动器，前台可能是
+                # 启动器进程，名字对不上就再看一眼窗口标题：标题带名单里的词，
+                # 或带 GTA 相关的项目名，都算在游戏里。
+                _FE['ok'] = _game_title_hit(ttl, games)
+            if _FE['ok']:
+                _FE['seen'] = now
+                _hw = ctypes.windll.user32.GetForegroundWindow()
+                if _hw:
+                    _FE['hwnd'] = int(_hw)      # 记下来，关布局面板时把焦点还回去
     if _FE['ok']:
         return True
     return (now - _FE['seen']) < 1.0
@@ -1962,7 +2016,8 @@ class Bar:
         if not in_game():
             if not getattr(self, '_nogame_at', 0.0):
                 self._nogame_at = time.monotonic()
-                log('hide', self.key, 'not in game', front_exe() or '-')
+                log('hide', self.key, 'not in game', front_exe() or '-',
+                    repr(front_title()[:48]))
             self._ov_hide()
             return
         self._nogame_at = 0.0
@@ -2385,6 +2440,10 @@ class App:
         for bar in self.bars.values():
             bar.leave_config()
         save_conf(conf)
+        try:                    # 焦点还给游戏，别让它落到置顶的启动器上
+            self.root.after(150, focus_game)
+        except tk.TclError:
+            pass
 
     def quit(self):
         try:

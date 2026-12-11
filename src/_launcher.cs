@@ -9,7 +9,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: System.Reflection.AssemblyFileVersion("1.7.1")]
+[assembly: System.Reflection.AssemblyFileVersion("1.7.9.1")]
 
 class FishSubLauncher : Form
 {
@@ -85,7 +85,7 @@ class FishSubLauncher : Form
             python = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
                   + @"\Programs\Python\Python312\python.exe";
 
-        Text = "FishSub 启动器 v1.7.7";
+        Text = "FishSub 启动器 v1.7.9.1";
         AutoScaleMode = AutoScaleMode.None;   // 坐标我们自己按 K 乘，不让 WinForms 再算一遍
         try
         {
@@ -609,20 +609,16 @@ class FishSubLauncher : Form
             }
         }
         // 一个总按钮：任一包缺就出现；缺的是「待展开」形态就写「展开」
-        // 只有「一条都没有」才推整包下载：网盘本来就是四个分包，装一个用一条，
-        // 部分缺的时候按钮该安静待着，想补哪个自己丢 zip 进去（丢了就变「一键解压」）。
-        int missN = 0, okN = 0;
-        bool anyPrepare = false;
+        bool anyMissing = false, anyPrepare = false;
         for (int i = 0; i < PACK_KEYS.Length; i++)
         {
             string st2;
             packs.TryGetValue(PACK_KEYS[i], out st2);
-            if (st2 == "ok") { okN++; continue; }
-            missN++;
+            if (st2 == "ok") continue;
+            anyMissing = true;
             if (st2 == "needs-prepare") anyPrepare = true;
         }
-        btnMiss = (okN == 0 && missN > 0);
-        btnNeedPrepare = anyPrepare && okN == 0;
+        btnMiss = anyMissing; btnNeedPrepare = anyPrepare;
         // 缺包的那一条直接禁用，点了也开不出来
         for (int i = 0; i < chkOn.Length; i++)
         {
@@ -1899,7 +1895,7 @@ class FishSubLauncher : Form
         catch { return null; }
     }
 
-    // 标题带版本号（FishSub 启动器 v1.7.7），精确匹配会一个都找不到 → 拿前缀比。
+    // 标题带版本号（FishSub 启动器 v1.7.9.1），精确匹配会一个都找不到 → 拿前缀比。
     static IntPtr FindLauncherWindow()
     {
         IntPtr found = IntPtr.Zero;
