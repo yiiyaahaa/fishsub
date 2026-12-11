@@ -486,7 +486,9 @@ class Overlay:
             self._empty_ts = 0.0
             self._last_sig = None
             self.clear()
-            self.hide()
+            # 不 SW_HIDE：无边框全屏下，topmost 分层窗口一旦隐藏，topmost 那条带
+            # 就还给了任务栏，它会立刻压到游戏前面露一截。clear() 现在真的会擦
+            # 屏（补了写回），窗口留着不画东西，任务栏也就没机会往上挤。
             return
         self._empty_ts = 0.0
         try:
@@ -514,6 +516,12 @@ class Overlay:
 
     def clear(self):
         self.buf[:] = 0
+        # 清零后必须写回 DIB 再 blit：只改 buf 不改 bits，UpdateLayeredWindow
+        # 刷上去的还是上一帧，屏幕永远擦不掉（1.7.9.1 靠后面的 hide() 掩盖了这个洞）。
+        np.copyto(np.ctypeslib.as_array(ctypes.cast(self.bits, ctypes.POINTER(ctypes.c_ubyte)),
+                                        shape=(self.sh * self.sw * 4,)).reshape(self.sh, self.sw, 4),
+                  self.buf)
+        self._empty = True
         self._blit()
 
     def close(self):
