@@ -225,19 +225,27 @@ STATION_UNKNOWN = '歌曲未匹配电台'
 POLICE_UNIT_ZH = {'tracking': '跟踪', 'tactical': '战术', 'air': '空中', 'patrol': '巡逻',
                   'k9': '警犬', 'traffic': '交通', 'swat': '特警', 'detective': '侦查',
                   'roadblock': '路障', 'barricade': '路障', 'boat': '水上', 'marine': '水上'}
-POLICE_STAGE_ZH = {'enroute': '在途', 'on_scene': '已到场', 'deployed': '部署中', 'deploying': '部署中',
+POLICE_STAGE_ZH = {'enroute': '在途', 'en_route': '在途', 'on_scene': '已到场',
+                   'deployed': '部署中', 'deploying': '部署中',
                    'waiting': '等待', 'clearing': '撤离中', 'withdrawn': '已撤离', 'searching': '搜索',
                    'arriving': '在途', 'staging': '待命', 'requested': '已请求', 'ordered': '已下令',
+                   'authorized': '已批准',
                    'unavailable': '不可用', 'returning': '返航', 'refueling': '加油中',
                    'expected': '预计到达', 'dispatched': '已派出', 'reported': '已通报',
                    'withdrawing': '撤离中'}
 POLICE_PART_ZH = {'top': '上装', 'bottom': '下装', 'fullBody': '全身', 'headgear': '头饰'}
 POLICE_SEARCH_ZH = {'searching': '搜索中', 'resumed': '恢复搜索', 'suspended': '暂停搜索',
                     'withdrawn': '已撤回', 'blockade': '路障已设置',
-                    # 库里实际出现的就这两个值（ordered / active），原来没收录会直接显示英文
-                    'ordered': '搜索已下令', 'active': '搜索进行中'}
+                    # 引擎 search.state 的四个值是 active / ordered / requested / standdown
+                    # （police_ui_metadata.py 的 VALUE_ENUMS），后两个原来没收，界面上直接显示英文
+                    'ordered': '搜索已下令', 'active': '搜索进行中',
+                    'requested': '请求搜索', 'standdown': '搜捕结束'}
 # location.role：同一条地名配不同 role 意思完全不同（报案地点 / 正赶往 / 路障点 / 证据销毁点）
 POLICE_LOC_ROLE_ZH = {'incident_site': '事发地', 'possible_incident_site': '疑似事发地',
+                      # police_metadata.py 的三选一里两个是裸名字（incident / destination），
+                      # 以前只收了带后缀的 incident_site / police_destination，于是这两种
+                      # 都掉进兜底，屏幕上写成「最后位置 …」
+                      'incident': '事发地', 'destination': '警力前往',
                       'reported': '报案地点', 'route': '行进路线',
                       'police_destination': '警力前往', 'recorded_sighting': '记录目击',
                       'last_seen': '最后目击', 'observed': '目击点',
@@ -263,7 +271,7 @@ POLICE_LOC_ICON = {'officer_casualty_site': 'casualty', 'collision_site': 'crash
                    'abandoned_vehicle_site': 'car', 'located_vehicle_site': 'car',
                    'last_seen': 'footprint', 'last_reported_vicinity': 'footprint',
                    'recorded_sighting': 'pin', 'observed': 'pin'}
-POLICE_VISUAL_ZH = {'reported': '已通报', 'visual': '目视中',
+POLICE_VISUAL_ZH = {'reported': '已通报', 'visual': '目视中', 'regained': '重新目视',
                     'suspected': '疑似目击', 'lost': '失去目视'}
 # 行内图标（_overlay.py 从 assets/icons/hud/npy/*.npy 载入，路径抄自 Veyra 的
 # PoliceChannelOverlay.qml:1794 / :1993 / :2110，同一套设计语言）
@@ -272,8 +280,10 @@ POLICE_VISUAL_ICON = {'reported': 'reported', 'visual': 'eye', 'regained': 'eye_
                       'searching': 'searching', 'standdown': 'standdown'}
 # 搜索状态：原来一律画搜索弧，暂停/撤回/路障也都是它
 POLICE_SEARCH_ICON = {'searching': 'searching', 'active': 'searching', 'ordered': 'searching',
+                      'requested': 'searching',
                       'resumed': 'searching', 'suspended': 'search_pause',
-                      'withdrawn': 'standdown', 'blockade': 'roadblock'}
+                      'withdrawn': 'standdown', 'standdown': 'standdown',
+                      'blockade': 'roadblock'}
 
 
 def _mobility_icon(mob):
@@ -290,6 +300,10 @@ def _mobility_icon(mob):
         return 'foot'
     if mode == 'bicycle' or rm in ('bicycle', 'biking', 'cycling'):
         return 'bicycle'
+    # 引擎 mobility.mode 的取值里有 train（police_ui_metadata.py 的 VALUE_ENUMS），
+    # 原来落到下面统一当成车；图标是后补的 assets/icons/hud/npy/train.npy
+    if mode in ('train', 'tram') or rm in ('train', 'tram'):
+        return 'train'
     return 'car'
 POLICE_TAGS = {'reported': '已响应', 'responding': '已响应', 'heat': '追捕中',
                'heat_known': '追捕中 · 特征已锁定', 'heat_unknown': '追捕中 · 特征不明',
@@ -629,6 +643,15 @@ _UI_PROCESS = frozenset((
 # 自家窗口：启动器面板 / 布局遮罩 / 字幕层。它们抢到前台不代表玩家离开了游戏。
 _SELF_PROCESS = frozenset(('fishsub启动器.exe',))
 _SELF_TITLE = 'fishsub 启动器'
+# Windows 11 的 shell 子进程会莫名其妙地拿到前台（搜索框浮层、开始菜单预加载、
+# 输入法宿主），它们不画任何东西，但 GetForegroundWindow 会返回它们：
+# 日志里 searchhost.exe 一个人就占了 98 次 not in game，每次五条字幕一起收掉。
+# 跟前台是自家窗口一样处理 —— 保留上一次判定，不把它们当成切出游戏。
+_SHELL_PROCESS = frozenset(('searchhost.exe', 'searchapp.exe',
+                            'startmenuexperiencehost.exe',
+                            'shellexperiencehost.exe', 'textinputhost.exe',
+                            # 托盘点消息、群通知弹窗时 QQ 会拿到前台但不显示窗口
+                            'qq.exe', 'qqnt.exe'))
 
 
 _GAME_TITLE_RE = re.compile(
@@ -683,6 +706,7 @@ def in_game():
         mine = (not _FE['name']
                 or front_pid() == os.getpid()
                 or _FE['name'] in _SELF_PROCESS
+                or _FE['name'] in _SHELL_PROCESS
                 or (ttl or '').strip().lower().startswith(_SELF_TITLE))
         if mine:
             if _FE['ok']:
@@ -2979,12 +3003,21 @@ class App:
         return [l for l, _i in _pairs]
 
     def police_wanted(self, st=None):
-        """还在通缉/追捕/追踪目视丢失阶段就返回 True，面板要一直挂着。"""
+        """只要引擎还在报这起案子就返回 True，面板要一直挂着。
+
+        引擎给的 wantedStyle.state 共有 reported / responding / pursuit /
+        visual_lost / heat_known / heat_unknown / heat / inactive 八种
+        （见 app/gamesub/police_ui_metadata.py 的 _STATE 与 police_metadata
+        的 _refresh_action）。reported（刚接到报案）与 responding（警力在
+        赶来、还没看见你）是整条时间线里最长的一段，以前没放进这个元组，
+        结果只有真被目视的那一刻面板才亮一下。
+        """
         st = self._police_status if st is None else st
         st = st or {}
         state = ((st.get('wantedStyle') or {}).get('state')
                  or (st.get('wantedPhase') or {}).get('state') or '')
-        return state in ('heat', 'heat_known', 'heat_unknown', 'pursuit', 'visual_lost')
+        return state in ('reported', 'responding', 'heat', 'heat_known',
+                         'heat_unknown', 'pursuit', 'visual_lost')
 
     def fresh_police_hud(self, force=False):
         """合并后的唯一警情面板：有状态就刷新；通缉期间每秒续命一次。"""
@@ -3001,7 +3034,7 @@ class App:
         _icons = list(getattr(self, '_police_panel_icons', None) or [])
         _icon_map = {i: n for i, n in enumerate(_icons[:len(lines)]) if n}
         now = time.monotonic()
-        keep = 6.0 if self.police_wanted() else 12.0
+        keep = 15.0          # 一条播报亮 15 秒（原 6 秒，一闪一闪）；不做常驻
         try:
             same = ([list(x) for x in hud.lines] == [list(x) for x in lines]
                     and dict(getattr(hud, 'line_icons', None) or {}) == _icon_map)
@@ -3015,7 +3048,7 @@ class App:
             # 内容没变：只续显示，不续"情报时间"。
             # 照上游 Veyra 的做法——整卡 30 秒没有新情报就退场，
             # 退场只收起显示，不动后端状态。
-            left = 60.0 - (now - float(getattr(self, '_police_ui_ts', now)))
+            left = 120.0 - (now - float(getattr(self, '_police_ui_ts', now)))
             if left <= 0:
                 hud.hide()
                 return
@@ -3263,7 +3296,7 @@ class App:
         # 60 秒没有任何新情报 → 整场清掉（状态/缓存/台词/面板一起走）。
         try:
             _ui = float(getattr(self, '_police_ui_ts', 0.0) or 0.0)
-            if _ui and getattr(self, '_police_status', None) and time.monotonic() - _ui > 60.0:
+            if _ui and getattr(self, '_police_status', None) and time.monotonic() - _ui > 120.0:
                 log('police case expired', '%.1fs' % (time.monotonic() - _ui))
                 # 先留一份快照再清：指纹要从「这一场的内容」取，
                 # 清完再取就只剩空了

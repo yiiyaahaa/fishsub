@@ -9,7 +9,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: System.Reflection.AssemblyFileVersion("1.7.9.2")]
+[assembly: System.Reflection.AssemblyFileVersion("1.7.9.3")]
 
 class FishSubLauncher : Form
 {
@@ -54,7 +54,45 @@ class FishSubLauncher : Form
     bool autoFollow = true;
     TextBox tbGta;
     string gtaPath = "";
-    string[] gameNames = new string[] { "game_scarlett_master", "PlayGTAVI", "GTA6", "Larp" };
+    // 游戏进程名单以 config.json 的 game_process 为准（跟字幕端同一份），
+    // 硬编码只做兜底。原来只写死四个名字，跑 vodka / larpcity / lvegas 这类
+    // 兼容层时启动器认不出「游戏在跑」，勾了自动跟随也不动。
+    static readonly string[] _GAME_FALLBACK = new string[] {
+        "game_scarlett_master", "PlayGTAVI", "GTA6", "Larp",
+        "vodka", "larpcity", "lvegas", "moxya", "americas", "scarlett", "scarlettx",
+        "xvalkyrie", "victory", "darner", "arclab", "vicecity", "grandtheftauto"
+    };
+    string[] gameNames = LoadGameNames();
+    DateTime gameNamesAt = DateTime.MinValue;
+
+    static string[] LoadGameNames()
+    {
+        var fb = _GAME_FALLBACK;
+        try
+        {
+            string dir = AppDomain.CurrentDomain.BaseDirectory;
+            string p = System.IO.Path.Combine(dir, "config.json");
+            if (!System.IO.File.Exists(p)) p = System.IO.Path.Combine(dir, "config.default.json");
+            if (!System.IO.File.Exists(p)) return fb;
+            string t = System.IO.File.ReadAllText(p, System.Text.Encoding.UTF8);
+            int i = t.IndexOf("\"game_process\"");
+            if (i < 0) return fb;
+            int q1 = t.IndexOf('"', i + 14);
+            if (q1 < 0) return fb;
+            int q2 = t.IndexOf('"', q1 + 1);
+            if (q2 < 0) return fb;
+            string csv = t.Substring(q1 + 1, q2 - q1 - 1);
+            var list = new System.Collections.Generic.List<string>();
+            foreach (string w0 in csv.Split(','))
+            {
+                string w = w0.Trim();
+                if (w.Length > 0 && !list.Contains(w)) list.Add(w);
+            }
+            foreach (string f in fb) if (!list.Contains(f)) list.Add(f);
+            return list.Count > 0 ? list.ToArray() : fb;
+        }
+        catch { return fb; }
+    }
     bool gameWas = false;
     DateTime lastManualStop = DateTime.MinValue;   // 用户自己点了「关闭字幕」
     DateTime lastRevive = DateTime.MinValue;       // 上次自动拉起字幕
@@ -85,7 +123,7 @@ class FishSubLauncher : Form
             python = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
                   + @"\Programs\Python\Python312\python.exe";
 
-        Text = "FishSub 启动器 v1.7.9.2";
+        Text = "FishSub 启动器 v1.7.9.3";
         AutoScaleMode = AutoScaleMode.None;   // 坐标我们自己按 K 乘，不让 WinForms 再算一遍
         try
         {
@@ -1102,6 +1140,8 @@ class FishSubLauncher : Form
     void FollowGame()
     {
         if (!autoFollow || followBusy) return;
+        // 用户改了 config 里的名单不用重开启动器
+        if ((DateTime.Now - gameNamesAt).TotalSeconds > 30) { gameNamesAt = DateTime.Now; gameNames = LoadGameNames(); }
         bool g = GameRunning();
         bool r = Running();
         // 守护：游戏还在跑，但字幕进程掉了（自己崩了 / 被别的程序清了）→ 拉回来。
@@ -1895,7 +1935,7 @@ class FishSubLauncher : Form
         catch { return null; }
     }
 
-    // 标题带版本号（FishSub 启动器 v1.7.9.2），精确匹配会一个都找不到 → 拿前缀比。
+    // 标题带版本号（FishSub 启动器 v1.7.9.3），精确匹配会一个都找不到 → 拿前缀比。
     static IntPtr FindLauncherWindow()
     {
         IntPtr found = IntPtr.Zero;
