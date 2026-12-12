@@ -3196,6 +3196,21 @@ class App:
                                         _merged.pop(_fk, None)
                                 except Exception:
                                     pass
+                            elif isinstance(_fv, list) and _fv and isinstance(_fv[0], dict):
+                                # 部署/单位这类是数组，每个条目自带 updatedAt。
+                                # 引擎的状态跨案子不清，上一场撤走的单位会一直跟着，
+                                # 所以比本场开始还旧的条目，逐条剔掉。
+                                _kept = []
+                                for _it in _fv:
+                                    if 'updatedAt' in _it:
+                                        try:
+                                            if float(_it.get('updatedAt') or 0) < _ct:
+                                                continue
+                                        except Exception:
+                                            pass
+                                    _kept.append(_it)
+                                if len(_kept) != len(_fv):
+                                    _merged[_fk] = _kept
                     _stale = getattr(self, '_police_stale', None) or {}
                     if _stale and time.monotonic() - float(getattr(self, '_police_stale_at', 0.0) or 0.0) < 600.0:
                         for _sk, _sig in list(_stale.items()):

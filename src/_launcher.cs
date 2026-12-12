@@ -9,7 +9,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: System.Reflection.AssemblyFileVersion("1.7.9.4")]
+[assembly: System.Reflection.AssemblyFileVersion("1.7.9.5")]
 
 class FishSubLauncher : Form
 {
@@ -125,7 +125,7 @@ class FishSubLauncher : Form
             python = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
                   + @"\Programs\Python\Python312\python.exe";
 
-        Text = "FishSub 启动器 v1.7.9.4";
+        Text = "FishSub 启动器 v1.7.9.5";
         AutoScaleMode = AutoScaleMode.None;   // 坐标我们自己按 K 乘，不让 WinForms 再算一遍
         try
         {
@@ -1950,7 +1950,7 @@ class FishSubLauncher : Form
         catch { return null; }
     }
 
-    // 标题带版本号（FishSub 启动器 v1.7.9.4），精确匹配会一个都找不到 → 拿前缀比。
+    // 标题带版本号（FishSub 启动器 v1.7.9.5），精确匹配会一个都找不到 → 拿前缀比。
     static IntPtr FindLauncherWindow()
     {
         IntPtr found = IntPtr.Zero;
