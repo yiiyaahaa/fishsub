@@ -9,7 +9,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: System.Reflection.AssemblyFileVersion("1.7.9.3")]
+[assembly: System.Reflection.AssemblyFileVersion("1.7.9.4")]
 
 class FishSubLauncher : Form
 {
@@ -33,6 +33,7 @@ class FishSubLauncher : Form
     System.Windows.Forms.Timer saveTimer;
     NotifyIcon tray;
     Label lbFollow;
+    Label lbGate;
     static readonly string[] PACK_NAMES = { "歌词", "电台", "路人", "警情" };
     static readonly string[] PACK_KEYS = { "music", "radio", "npc", "policehud" };
     static readonly string[] PACK_ASSET = { "Music", "Radio", "NPC", "Police" };
@@ -52,6 +53,7 @@ class FishSubLauncher : Form
     const string REPO_URL = "https://github.com/liusihang/Veyra-LocalizationPlus/releases";
     Dictionary<string, string> packs = new Dictionary<string, string>();
     bool autoFollow = true;
+    bool gameOnly = true;          // 是否只在前台游戏时显示字幕（= config.json 的 game_only）
     TextBox tbGta;
     string gtaPath = "";
     // 游戏进程名单以 config.json 的 game_process 为准（跟字幕端同一份），
@@ -123,7 +125,7 @@ class FishSubLauncher : Form
             python = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
                   + @"\Programs\Python\Python312\python.exe";
 
-        Text = "FishSub 启动器 v1.7.9.3";
+        Text = "FishSub 启动器 v1.7.9.4";
         AutoScaleMode = AutoScaleMode.None;   // 坐标我们自己按 K 乘，不让 WinForms 再算一遍
         try
         {
@@ -131,7 +133,7 @@ class FishSubLauncher : Form
                 K = Math.Max(1f, g.DpiX / 96f);
         }
         catch { K = 1f; }
-        ClientSize = new Size(S(474), S(566));
+        ClientSize = new Size(S(474), S(588));
         BackColor = Color.FromArgb(21, 23, 27);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
@@ -302,19 +304,24 @@ class FishSubLauncher : Form
         lbFollow.Cursor = Cursors.Hand;
         lbFollow.Click += delegate { autoFollow = !autoFollow; PaintFollow(); SaveConf(); };
 
+        lbGate = Add(24, 340, "\u2611  仅前台游戏显示字幕（显示异常就取消勾选）", 8.5f, false, Color.FromArgb(154, 167, 182));
+        lbGate.AutoSize = true;
+        lbGate.Cursor = Cursors.Hand;
+        lbGate.Click += delegate { gameOnly = !gameOnly; PaintGate(); SaveConf(); };
+
         for (int i = 0; i < 4; i++)
         {
             int idx = i;
-            packLb[i] = Add(24 + i * 84, 344, PACK_NAMES[i] + " …", 8.5f, false, Color.FromArgb(154, 167, 182));
+            packLb[i] = Add(24 + i * 84, 366, PACK_NAMES[i] + " …", 8.5f, false, Color.FromArgb(154, 167, 182));
             packLb[i].AutoSize = true;
             // 「警情 ✗」比「警情」宽一个字符，按钮要再往右让一格，否则会被标签压住
             packDl[i] = null;      // 上游 2026-12 起四库并成一个整包，四个下载按钮并成一个
         }
 
-        Add(24, 374, "GTA 启动程序（exe / bat / cmd / lnk）", 9f, false, Color.FromArgb(160, 172, 186));
+        Add(24, 396, "GTA 启动程序（exe / bat / cmd / lnk）", 9f, false, Color.FromArgb(160, 172, 186));
         tbGta = new TextBox
         {
-            Location = new Point(S(24), S(396)), Size = new Size(S(248), S(26)),
+            Location = new Point(S(24), S(418)), Size = new Size(S(248), S(26)),
             BorderStyle = BorderStyle.FixedSingle,
             BackColor = Color.FromArgb(28, 32, 38),
             ForeColor = Color.FromArgb(216, 222, 233),
@@ -327,15 +334,15 @@ class FishSubLauncher : Form
         var bGta = Btn("▶  启动 GTA", 344, 396, true, 104, delegate { LaunchGta(); });
         bGta.Height = S(26); bGta.Font = new Font("Microsoft YaHei UI", 8.5f);
 
-        Btn("⛶  编辑布局 (Ctrl+F1)", 24, 440, true, 236, delegate { FullscreenConfig(); });
+        Btn("⛶  编辑布局 (Ctrl+F1)", 24, 462, true, 236, delegate { FullscreenConfig(); });
         btnUnzip = Btn("📦  一键解压", 272, 440, false, 124, delegate { BtnUnzipClick(); });
         btnUnzip.Visible = false;
         btnUnzip.Font = new Font("Microsoft YaHei UI", 9f);
 
-        Add(24, 494, "资源包 zip 丢进 GameSub → 点「一键解压」；缺资源就点【下载资源包】", 8f, false, Color.FromArgb(95, 107, 120));
-        Add(24, 514, "Ctrl+F1 布局 / Ctrl+F2 启动器", 8f, false, Color.FromArgb(95, 107, 120));
+        Add(24, 516, "资源包 zip 丢进 GameSub → 点「一键解压」；缺资源就点【下载资源包】", 8f, false, Color.FromArgb(95, 107, 120));
+        Add(24, 536, "Ctrl+F1 布局 / Ctrl+F2 启动器", 8f, false, Color.FromArgb(95, 107, 120));
 
-        lbRepo = Add(24, 536, "资源包仓库：github.com/liusihang/Veyra-LocalizationPlus/releases", 8f, false, Color.FromArgb(110, 160, 220));
+        lbRepo = Add(24, 558, "资源包仓库：github.com/liusihang/Veyra-LocalizationPlus/releases", 8f, false, Color.FromArgb(110, 160, 220));
         lbRepo.AutoSize = true;
         lbRepo.Cursor = Cursors.Hand;
         lbRepo.Click += delegate { OpenRepo(); };
@@ -388,6 +395,12 @@ class FishSubLauncher : Form
     }
 
     // ---------- 自动跟随游戏
+
+    void PaintGate()
+    {
+        lbGate.Text = (gameOnly ? "\u2611  " : "\u2610  ") + "仅前台游戏显示字幕（显示异常就取消勾选）";
+        lbGate.ForeColor = gameOnly ? Color.FromArgb(154, 167, 182) : Color.FromArgb(120, 130, 143);
+    }
 
     void PaintFollow()
     {
@@ -1707,6 +1720,7 @@ class FishSubLauncher : Form
             trkHold.Value = Math.Max(trkHold.Minimum, Math.Min(trkHold.Maximum, (int)Math.Round(h * 10)));
             lbHoldVal.Text = (trkHold.Value / 10.0).ToString("0.0");
         }
+        if (d.TryGetValue("game_only", out v)) { gameOnly = v.Trim() != "0"; PaintGate(); }
         for (int i = 0; i < BAR_KEYS.Length; i++)
         {
             if (d.TryGetValue("on_" + BAR_KEYS[i], out v)) { chkOn[i] = v != "0"; PaintChk(i); }
@@ -1741,6 +1755,7 @@ class FishSubLauncher : Form
         var sb = new System.Text.StringBuilder();
         sb.Append("set hold=").Append(HoldVal().ToString("0.0", System.Globalization.CultureInfo.InvariantCulture));
         sb.Append(" auto_follow=").Append(autoFollow ? 1 : 0);
+        sb.Append(" game_only=").Append(gameOnly ? 1 : 0);
         for (int i = 0; i < BAR_KEYS.Length; i++)
         {
             sb.Append(" on_").Append(BAR_KEYS[i]).Append('=').Append(chkOn[i] ? 1 : 0);
@@ -1935,7 +1950,7 @@ class FishSubLauncher : Form
         catch { return null; }
     }
 
-    // 标题带版本号（FishSub 启动器 v1.7.9.3），精确匹配会一个都找不到 → 拿前缀比。
+    // 标题带版本号（FishSub 启动器 v1.7.9.4），精确匹配会一个都找不到 → 拿前缀比。
     static IntPtr FindLauncherWindow()
     {
         IntPtr found = IntPtr.Zero;

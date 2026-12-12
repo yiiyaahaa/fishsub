@@ -46,7 +46,8 @@ def dump():
     out = ['hold=%s' % c.get('hold', 3.4),
            'size=%s' % c.get('size', 26),
            'device=%s' % (c.get('device') or 'auto'),
-           'gta=%s' % (c.get('gta') or '')]
+           'gta=%s' % (c.get('gta') or ''),
+           'game_only=%d' % (1 if c.get('game_only', True) else 0)]
     for k in BARS:
         b = c.get('bars', {}).get(k, {})
         out.append('on_%s=%d' % (k, 1 if b.get('on', True) else 0))
@@ -120,6 +121,8 @@ def apply_pairs(pairs):
                 c['gta'] = v.strip()
             elif k == 'auto_follow':
                 c['auto_follow'] = v.strip() not in ('0', 'false', 'False')
+            elif k == 'game_only':
+                c['game_only'] = v.strip() not in ('0', 'false', 'False')
         except ValueError:
             pass
     save(c)

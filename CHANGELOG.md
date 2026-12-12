@@ -1,5 +1,10 @@
 # 更新记录
 
+### v1.7.9.4
+
+- **启动器多了一个逃生开关**：`☑ 仅前台游戏显示字幕（显示异常就取消勾选）`，就在「自动跟随游戏」下面。勾着就是原来的行为（只认游戏在前台）；取消勾选后主程序不再判断前台是谁，字幕只由内容和过期时间决定 —— 切桌面、开浏览器、挂 QQ 都不会再把五条字幕一起收掉。默认勾选。改完**立即生效**（主程序每帧比 `config.json` 的 mtime，变了就整份重载 `reload_conf_if_changed`），不用重启字幕。
+- **修好 1.7.9.3 的启动崩溃**：识别线程里那行诊断输出 `[probe] searching %ds level=.1f dB` 少了 % 符号（写成了 `level=.1f`），两个参数只配一个占位符，`TypeError: not all arguments converted during string formatting` 直接把 worker 打死，引擎报「All recognition resources failed to load or query」，表现是一句字幕都不出。现已改成 `%.1f`，并对 `level` 做了 `float(... or 0.0)` 兜底。
+
 ### v1.7.9.3
 
 - **警情报告一开始就上屏**：引擎把一起案子的状态分成 `reported`（刚接到报案）、`responding`（警力赶来、还没看见你）、`heat_*`、`pursuit`、`visual_lost` 几种，面板的"还挂着"判据原来只收了后几种，`reported` / `responding` 这两段最长的时间没算进去 —— 于是报案阶段面板根本不亮，非得等真被目视才闪一下。现在八个状态全收，`已响应` / `目视追捕` / `失去目视` 都有对应标题。
