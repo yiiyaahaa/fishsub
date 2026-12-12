@@ -3,7 +3,6 @@
 ### v1.7.9.4
 
 - **启动器多了一个逃生开关**：`☑ 仅前台游戏显示字幕（显示异常就取消勾选）`，就在「自动跟随游戏」下面。勾着就是原来的行为（只认游戏在前台）；取消勾选后主程序不再判断前台是谁，字幕只由内容和过期时间决定 —— 切桌面、开浏览器、挂 QQ 都不会再把五条字幕一起收掉。默认勾选。改完**立即生效**（主程序每帧比 `config.json` 的 mtime，变了就整份重载 `reload_conf_if_changed`），不用重启字幕。
-- **修好 1.7.9.3 的启动崩溃**：识别线程里那行诊断输出 `[probe] searching %ds level=.1f dB` 少了 % 符号（写成了 `level=.1f`），两个参数只配一个占位符，`TypeError: not all arguments converted during string formatting` 直接把 worker 打死，引擎报「All recognition resources failed to load or query」，表现是一句字幕都不出。现已改成 `%.1f`，并对 `level` 做了 `float(... or 0.0)` 兜底。
 
 ### v1.7.9.3
 
