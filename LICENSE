@@ -1,4 +1,13 @@
-MIT License
+FishSub 的许可证说明
+=====================
+
+这个包里混着两批代码，许可证不一样。别看错。
+
+1) FishSub 本体 —— MIT
+-----------------------
+适用文件：FishSub.pyw、_overlay.py、_packs.py、_prepare.py、_conf.py、
+_launcher.cs、FishSub启动器.exe、fishsub.ico、README.md、使用说明.txt，
+以及本目录下其它没有特别注明的文件。
 
 Copyright (c) 2026 FishSub contributors
 
@@ -19,3 +28,18 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+2) app/gamesub、libs、runtime —— 上游 GPL-3.0
+---------------------------------------------
+app/gamesub/ 与 libs/ 里的识别引擎来自上游项目
+    https://github.com/liusihang/Veyra-LocalizationPlus
+该仓库以 GNU General Public License v3.0 授权，全文见本目录
+LICENSE-GPL-3.0.txt。runtime/ 是 Python 官方发行版，其自身许可证见
+runtime/ 内的说明文件。app/licenses/ 下是引擎所依赖各组件的第三方许可证，
+分发时请一并保留。
+
+换句话说：你改 FishSub 的启动器、叠字层、打包脚本，随便改随便发；
+但你若修改或再分发 app/gamesub 与 libs，那部分要按 GPL-3.0 来
+（保留声明、提供对应源码）。
+
+上游与本项目的关系、版本来源、源码获取方式见 THIRD-PARTY.md。

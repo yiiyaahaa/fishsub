@@ -9,7 +9,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: System.Reflection.AssemblyFileVersion("1.7.9.5")]
+[assembly: System.Reflection.AssemblyFileVersion("1.8")]
 
 class FishSubLauncher : Form
 {
@@ -125,7 +125,7 @@ class FishSubLauncher : Form
             python = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
                   + @"\Programs\Python\Python312\python.exe";
 
-        Text = "FishSub 启动器 v1.7.9.5";
+        Text = "FishSub 启动器 v1.8";
         AutoScaleMode = AutoScaleMode.None;   // 坐标我们自己按 K 乘，不让 WinForms 再算一遍
         try
         {
@@ -849,15 +849,86 @@ class FishSubLauncher : Form
         throw new Exception("所有下载地址都失败：" + (lastErr == null ? "unknown" : lastErr.Message));
     }
 
+    // 拉最新 release 的资产清单。优先 GitHub API；API 被限流（403）/失败时改走网页：
+    // releases/latest 的 302 跳转拿 tag → expanded_assets 页面抓下载链接 → 拼回同样的 JSON。
+    string FetchReleaseJson()
+    {
+        try
+        {
+            using (var wc = new System.Net.WebClient())
+            {
+                wc.Encoding = System.Text.Encoding.UTF8;
+                wc.Headers.Add("User-Agent", "FishSub-Launcher");
+                string j = wc.DownloadString(REL_API);
+                if (j != null && j.IndexOf("\"assets\"", StringComparison.Ordinal) >= 0) return j;
+            }
+        }
+        catch (Exception ex) { Log("api fail: " + ex.Message); }
+
+        string tag = null;
+        var hreq = (System.Net.HttpWebRequest)System.Net.WebRequest.Create("https://github.com/liusihang/Veyra-LocalizationPlus/releases/latest");
+        hreq.AllowAutoRedirect = false;
+        hreq.UserAgent = "Mozilla/5.0";
+        hreq.Timeout = 30000;
+        using (var hresp = (System.Net.HttpWebResponse)hreq.GetResponse())
+        {
+            string loc = hresp.Headers["Location"] ?? "";
+            int k = loc.LastIndexOf("/tag/", StringComparison.Ordinal);
+            if (k >= 0) tag = loc.Substring(k + 5).Trim('/');
+        }
+        if (string.IsNullOrEmpty(tag)) throw new Exception("拿不到最新版本号");
+        string html;
+        using (var wc = new System.Net.WebClient())
+        {
+            wc.Encoding = System.Text.Encoding.UTF8;
+            wc.Headers.Add("User-Agent", "Mozilla/5.0");
+            html = wc.DownloadString("https://github.com/liusihang/Veyra-LocalizationPlus/releases/expanded_assets/" + tag);
+        }
+        var sb = new StringBuilder();
+        sb.Append("{\"tag_name\":\"").Append(tag).Append("\",\"assets\":[");
+        var rx = new System.Text.RegularExpressions.Regex("href=\"([^\"]*?/releases/download/[^\"]+)\"");
+        int cnt = 0;
+        foreach (System.Text.RegularExpressions.Match m in rx.Matches(html))
+        {
+            string href = m.Groups[1].Value;
+            string name = System.Uri.UnescapeDataString(href.Substring(href.LastIndexOf('/') + 1));
+            if (!name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
+                name.IndexOf(".zip.", StringComparison.OrdinalIgnoreCase) < 0) continue;
+            if (href.StartsWith("/")) href = "https://github.com" + href;
+            if (cnt > 0) sb.Append(",");
+            cnt++;
+            sb.Append("{\"name\":\"").Append(name).Append("\",\"browser_download_url\":\"")
+              .Append(System.Uri.UnescapeDataString(href)).Append("\"}");
+        }
+        sb.Append("]}");
+        Log("api fallback: " + tag + " assets=" + cnt);
+        if (cnt == 0) throw new Exception("上游 release 里没找到资源包");
+        return sb.ToString();
+    }
+
+    // 本机是不是只有 AMD 显卡（有 NVIDIA 时一律按 NVIDIA 包选）。
+    static bool IsAmdGpu()
+    {
+        try
+        {
+            var s = new ManagementObjectSearcher("SELECT Name FROM Win32_VideoController");
+            bool amd = false, nv = false;
+            foreach (ManagementObject o in s.Get())
+            {
+                string n = Convert.ToString(o["Name"]) ?? "";
+                if (n.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0) nv = true;
+                if (n.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0) amd = true;
+            }
+            return amd && !nv;
+        }
+        catch { return false; }
+    }
+
     // 单个包下载（老的四分包时代留下的入口；自动展开那条路还会走到这里）
     void DoDownload(string kw)
     {
-        string json;
-        using (var wc = new System.Net.WebClient())
-        {
-            wc.Headers.Add("User-Agent", "FishSub-Launcher");
-            json = wc.DownloadString(REL_API);
-        }
+        string json = FetchReleaseJson();
         string name, url;
         if (!FindAsset(json, kw, out name, out url))
             throw new Exception("上游 release 里没找到含 " + kw + " 的 zip");
@@ -874,12 +945,7 @@ class FishSubLauncher : Form
     // 拉上游 release，把整包（分卷 .zip.001/.002）或旧的四份分包全下到 GameSub
     void DoDownloadAll()
     {
-        string json;
-        using (var wc = new System.Net.WebClient())
-        {
-            wc.Headers.Add("User-Agent", "FishSub-Launcher");
-            json = wc.DownloadString(REL_API);
-        }
+        string json = FetchReleaseJson();
         var items = new System.Collections.Generic.List<string[]>();
         var rxSplit = new System.Text.RegularExpressions.Regex(
             "\"name\"\\s*:\\s*\"([^\"]+\\.zip\\.\\d{3})\"[\\s\\S]*?\"browser_download_url\"\\s*:\\s*\"([^\"]+)\"",
@@ -895,6 +961,16 @@ class FishSubLauncher : Form
             }
         }
         if (items.Count == 0) throw new Exception("上游 release 里没找到资源包");
+        // 2.2.6 起一个 release 同时放了 AMD / NVIDIA 两套 Full 三卷；只下本机显卡那套。
+        bool amdGpu = IsAmdGpu();
+        var gpuPref = new System.Collections.Generic.List<string[]>();
+        foreach (var it in items)
+        {
+            string n = it[0];
+            if (amdGpu && n.IndexOf("-AMD-", StringComparison.OrdinalIgnoreCase) >= 0) gpuPref.Add(it);
+            if (!amdGpu && n.IndexOf("-NVIDIA-", StringComparison.OrdinalIgnoreCase) >= 0) gpuPref.Add(it);
+        }
+        if (gpuPref.Count > 0) items = gpuPref;
         string gs = System.IO.Path.Combine(here, "GameSub");
         for (int i = 0; i < items.Count; i++)
         {
@@ -1027,6 +1103,28 @@ class FishSubLauncher : Form
         string tmp = System.IO.Path.Combine(gs, "_incoming", "x_" + Guid.NewGuid().ToString("N").Substring(0, 8));
         System.IO.Directory.CreateDirectory(tmp);
         System.IO.Compression.ZipFile.ExtractToDirectory(zipPath, tmp);
+
+        // 2.2.6+ 的 Full 包顶层是 GameSub/ + app/ + Veyra.exe（Veyra 播放器整包）；
+        // 只取四个资源目录和资源清单，别把播放器的 app/libs/runtime 倒进字幕目录。
+        string fullSub = System.IO.Path.Combine(tmp, "GameSub");
+        if (System.IO.Directory.Exists(fullSub) &&
+            (System.IO.File.Exists(System.IO.Path.Combine(tmp, "Veyra.exe")) ||
+             System.IO.Directory.Exists(System.IO.Path.Combine(tmp, "app"))))
+        {
+            foreach (string sub in new string[] { "music", "radio", "npc", "police" })
+            {
+                string sd = System.IO.Path.Combine(fullSub, sub);
+                if (System.IO.Directory.Exists(sd)) MergeDir(sd, System.IO.Path.Combine(gs, sub));
+            }
+            foreach (string fn in new string[] { "resources.json", "resources.available.json" })
+            {
+                string ff = System.IO.Path.Combine(fullSub, fn);
+                if (System.IO.File.Exists(ff))
+                    System.IO.File.Copy(ff, System.IO.Path.Combine(gs, fn), true);
+            }
+            try { System.IO.Directory.Delete(tmp, true); } catch { }
+            return;
+        }
 
         // 剥壳：只剥「整包套的那层外壳」（GameSub / LocalizationPlus 之类）。
         // 注意 release 包里常在外壳同层带一个 使用说明.md，那是散文件，不能因此判定"没有外壳"。
@@ -1950,7 +2048,7 @@ class FishSubLauncher : Form
         catch { return null; }
     }
 
-    // 标题带版本号（FishSub 启动器 v1.7.9.5），精确匹配会一个都找不到 → 拿前缀比。
+    // 标题带版本号（FishSub 启动器 v1.8），精确匹配会一个都找不到 → 拿前缀比。
     static IntPtr FindLauncherWindow()
     {
         IntPtr found = IntPtr.Zero;

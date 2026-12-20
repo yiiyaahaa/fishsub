@@ -50,7 +50,7 @@
 
 ## 资源包
 
-字幕数据来自上游 [Veyra-LocalizationPlus](https://github.com/liusihang/Veyra-LocalizationPlus/releases) 的完整字幕库（上游发的是两卷 `.001`/`.002`，我这边拆成四份方便按需下）：
+字幕数据来自上游 [Veyra-LocalizationPlus](https://github.com/liusihang/Veyra-LocalizationPlus/releases) 的完整字幕库（2.2.6.1 起上游发的是全功能整包，按显卡分 NVIDIA / AMD 两套、各三卷 `.zip.001/.002/.003`，启动器会按本机显卡只下一套、只取字幕资源）。2026-12-10 我也拆过四份分包，列在下面：
 
 | 包 | 内容 | 体积 |
 |---|---|---|
@@ -60,10 +60,10 @@
 | police | 警情通报 | ~3.2 GB |
 
 - **2026-12-10 我这边重新打了四份包**：`LocalizationPlus-Database-Radio/Music/NPC/Police-2026.12.8.zip`，内容取自上游 `v2.2.5.2` 的完整字幕库（上游发的是两卷 `.001/.002`，我拆成四份方便按需下）。各自顶层都是 `GameSub/`，丢进启动器目录点【一键解压】就行。**警情包是成品形态**，解压即用、不用再展开（2.1 GB → 3.2 GB）。
-- **四份分包在 [网盘](https://pan.quark.cn/s/94fa1b4af748)；上游 GitHub 上是两卷整包**（`Veyra-LocalizationPlus-2.2.5.2-Full-Subtitles.zip.001/.002`，合并 2.2 GB），内容一样，想从官方下也行——两个卷丢进 `GameSub`，启动器会自己拼。
+- 四份分包在 [网盘](https://pan.quark.cn/s/94fa1b4af748)；上游 GitHub 现在是 2.2.6.1 的 NVIDIA / AMD 两套 Full 包（各三卷，一套约 5 GB，里面除了字幕资源还带 Veyra 播放器），想从官方下也行——三卷丢进 `GameSub`，启动器会按本机显卡拼它那一套并只解出字幕资源。
 - 四个包相互独立：装一个用一条，装几个用几个。
-- **发行包不带数据库**（police 一套 3.2 GB，塞不进单个 Release 资产）。第一次打开启动器，「资源」那行四个全 ✗，右下角会出现【下载资源包】，点一下就把上游整包（`.001` + `.002` 两卷）全下下来、自动解压展开；也可以自己从网盘下四份分包丢进 `GameSub`，按钮会变成【一键解压】。
-- 直连 GitHub 不通时会自动尝试公共镜像。
+- **发行包不带数据库**（police 一套 3.2 GB，塞不进单个 Release 资产）。第一次打开启动器，「资源」那行四个全 ✗，右下角会出现【下载资源包】，点一下会下载上游全功能整包中对应本机显卡的那套（三卷 `.001/.002/.003`，约 5 GB），自动拼卷解压、只把 `music / radio / npc / police` 四个资源目录和资源清单装进 `GameSub`；也可以自己从网盘下四份分包丢进 `GameSub`，按钮会变成【一键解压】。
+- 直连 GitHub 不通时会自动尝试公共镜像；获取下载地址的 API 被限流（403）时自动改走 release 网页。
 - 只想先试听感：装 music 或 radio（60–70 MB）就够；police 最大，建议单独放最后下。
 
 ### 警情包（Police）
@@ -95,7 +95,7 @@ _prepare.py          警情包展开：.distribution\ → 能读的 sqlite / npy
 _mk_hud_icons.py     警情面板那套矢量图标的绘制与光栅化（改图标改这里）
 assets\icons\hud\npy  生成好的 96px 图标位图，运行时直接读
 runtime\             内置 Python 3.12（引擎用，不用另装）
-app\gamesub\         识别引擎（上游 Veyra 2.2.5.2，见 LICENSE）
+app\gamesub\         识别引擎（上游 Veyra 2.2.6.1，见 LICENSE）
 libs\                引擎依赖
 GameSub\             资源包：resources.json + radio\ music\ npc\ police\
   .distribution\    上游便携形态，展开完可以不管（点开头，默认隐藏）
@@ -174,7 +174,7 @@ python _mk_hud_icons.py       # 重新生成 assets\icons\hud\npy 下的图标�
 
 ## 许可
 
-代码 Apache-2.0，见 [LICENSE](LICENSE)。
+代码 MIT，见 [LICENSE](LICENSE)；识别引擎与字幕库的来源、许可见 [THIRD-PARTY.md](THIRD-PARTY.md)。
 
 字幕数据库与识别引擎归上游 [Veyra-LocalizationPlus](https://github.com/liusihang/Veyra-LocalizationPlus) 所有，本仓库只做显示层。
 

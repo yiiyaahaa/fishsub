@@ -1,9 +1,19 @@
 # 更新记录
 
+### v1.8
+
+- **识别引擎升到上游 2.2.6.1**：`app/gamesub` 整个换新（65 个文件，新增 `gamesub_compat.dll` 兼容层），警情库同步换成上游 2.2.6.1 的 `unified.*` 成品库；自检 `loaded 4 / loading 0 / issues []`。
+- **启动器：资源包下载恢复可用** —— GitHub API 被限流（403）时，启动器自动改走 release 网页（`releases/latest` 的 302 拿 tag → `expanded_assets` 页面抓资产链接），不再卡在「下载失败：(403) 已禁止」。
+- **只下本机显卡那一套**：上游 2.2.6.1 起一个 release 同时放了 AMD / NVIDIA 两套 Full 包（各三卷），启动器现在按显卡只选一套（有 NVIDIA 就选 NVIDIA），不再把两套 6 卷全拖下来。
+- **Full 包只取字幕资源**：解压顶层是 `GameSub/ + app/ + Veyra.exe` 的 Full 包时只合并 `music / radio / npc / police` 与资源清单，不把 Veyra 播放器的 `app / libs / runtime` 写进字幕目录。
+
+### v1.7.9.5
+
+- **警情换案子时不再带着上一场的部署**：引擎手里的部署清单是累积的，只有它自己收到清场才清 —— 上一场撤走的「战术单位 / 空中单位」会跟着新案子一起冒出来，面板上一直挂着。现在每条部署都带时间戳，换案子时比本场开始还旧的一律剔掉，部署数直接归零。
+
 ### v1.7.9.4
 
 - **启动器多了一个逃生开关**：`☑ 仅前台游戏显示字幕（显示异常就取消勾选）`，就在「自动跟随游戏」下面。勾着就是原来的行为（只认游戏在前台）；取消勾选后主程序不再判断前台是谁，字幕只由内容和过期时间决定 —— 切桌面、开浏览器、挂 QQ 都不会再把五条字幕一起收掉。默认勾选。改完**立即生效**（主程序每帧比 `config.json` 的 mtime，变了就整份重载 `reload_conf_if_changed`），不用重启字幕。
-- **修好 1.7.9.3 的启动崩溃**：识别线程里那行诊断输出 `[probe] searching %ds level=.1f dB` 少了 % 符号（写成了 `level=.1f`），两个参数只配一个占位符，`TypeError: not all arguments converted during string formatting` 直接把 worker 打死，引擎报「All recognition resources failed to load or query」，表现是一句字幕都不出。现已改成 `%.1f`，并对 `level` 做了 `float(... or 0.0)` 兜底。
 
 ### v1.7.9.3
 
