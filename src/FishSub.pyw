@@ -2363,6 +2363,7 @@ class App:
         self._eng_state = ''                     # 引擎自报状态（SEARCHING / LOCKED …）
         self._eng_restart_at = 0.0               # 上次自动重启 worker 的时间
         self._police_keep = {}
+        self._police_hud_sig = None
         self._hud_beat = 0.0
         self.engine.start(self.auto_device())
         for bar in self.bars.values():
@@ -2769,6 +2770,7 @@ class App:
         except Exception:
             self._case_stamp = 0.0
         self._police_units_at = time.monotonic()
+        self._police_hud_sig = None
         log('police reset', why)
 
     def _police_clear_stage(self):
@@ -3019,12 +3021,29 @@ class App:
         return state in ('reported', 'responding', 'heat', 'heat_known',
                          'heat_unknown', 'pursuit', 'visual_lost')
 
+    def clear_police_local(self, why=''):
+        """引擎整轮清空（status=None / idle_timeout）：本地状态与面板一起清。"""
+        log('police cleared', why or 'status=None')
+        self._police_status = None
+        self._police_stamp = 0.0
+        self._police_ui_ts = 0.0
+        self._police_keep = {}
+        self._police_report = ''
+        self._police_say = []
+        self._police_en = ('', 0.0)
+        self._police_panel_icons = []
+        self._police_hud_sig = None
+        _hud = self.bars.get('policehud')
+        if _hud is not None:
+            _hud.hide()
+
     def fresh_police_hud(self, force=False):
         """合并后的唯一警情面板：有状态就刷新；通缉期间每秒续命一次。"""
         hud = self.bars.get('policehud')
         if hud is None:
             return
         if not getattr(self, '_police_status', None):
+            self._police_hud_sig = None
             hud.hide()
             return
         # 只按「状态本身」决定显不显示：通缉/追捕态一直挂着，
@@ -3035,14 +3054,16 @@ class App:
         _icon_map = {i: n for i, n in enumerate(_icons[:len(lines)]) if n}
         now = time.monotonic()
         keep = 15.0          # 一条播报亮 15 秒（原 6 秒，一闪一闪）；不做常驻
-        try:
-            same = ([list(x) for x in hud.lines] == [list(x) for x in lines]
-                    and dict(getattr(hud, 'line_icons', None) or {}) == _icon_map)
-        except Exception:
-            same = False
+        # 去重看「上次渲染的警情文本签名」，不能看 hud.lines：
+        # 面板 15 秒到期时 hide() 会把 hud.lines 清空，下一条同内容的事件
+        # 就会被当成新内容重新弹出来、还把 120 秒计时重置。
+        _sig = (tuple((str(t), str(k)) for t, k in lines),
+                tuple(sorted(_icon_map.items())))
+        same = (getattr(self, '_police_hud_sig', None) == _sig)
         if not same:
+            self._police_hud_sig = _sig
             hud.set_lines(lines, now + keep, False, _icon_map)
-            self._police_ui_ts = now          # 面板一变就算新推送，重新计时 60 秒
+            self._police_ui_ts = now          # 面板一变就算新推送，重新计时 120 秒
             self._police_stamp = now
         else:
             # 内容没变：只续显示，不续"情报时间"。
@@ -3170,6 +3191,11 @@ class App:
                         self.bars['music'].set_lines(lines, time.monotonic() + 6.0)
                 elif kind == 'police':
                     st = ev.get('status')
+                    if not isinstance(st, dict):
+                        # 上游 idle_timeout / reset：整轮状态已清空，本地跟着清，
+                        # 不能留着旧 _police_status 把面板再画回来
+                        self.clear_police_local(ev.get('reason') or '')
+                        continue
                     # 上游 Veyra 的 30 秒规则：30 秒没有新情报 → 整卡重置（状态清空）；
                     # 有新情报（含警员台词）就一直滚，不重置。
                     _subj = ((st or {}).get('appearance') or {}).get('subjectId')
@@ -3244,6 +3270,8 @@ class App:
                     if any(w in _txt for w in _END_ZH) or any(w in _low for w in _END_EN):
                         self._police_status = None
                         self._police_stamp = 0.0
+                        self._police_ui_ts = 0.0
+                        self._police_hud_sig = None
                     try:
                         st2 = self._police_status or {}
                         lr = st2.get('lastReport') or {}
@@ -3332,6 +3360,7 @@ class App:
                 self._police_keep = {}
                 self._police_report = ''
                 self._police_ui_ts = 0.0
+                self._police_hud_sig = None
                 _hud = self.bars.get('policehud')
                 if _hud is not None:
                     _hud.hide()
