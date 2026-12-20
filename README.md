@@ -74,9 +74,9 @@
 
 丢进 `GameSub`，点【一键解压】。解完 `GameSub\police\2026.12.8-communications\` 里直接就是能读的 `unified.tracks.sqlite`、`police-metadata.sqlite` 这些。
 
-**② 上游两卷整包（2.2.5.2）** —— `Veyra-LocalizationPlus-2.2.5.2-Full-Subtitles.zip.001` + `.002`
+**② 上游三卷整包（2.2.6.1）** —— `Veyra-LocalizationPlus-2.2.6.1-NVIDIA-Full-Windows-x64.zip.001` + `.002` + `.003`（AMD 卡把文件名里的 `NVIDIA` 换成 `AMD`）
 
-两卷原样丢进 `GameSub`，启动器会按序拼成整包再解，同一次点击把四套库都装好。
+三卷放同一目录、原样丢进 `GameSub`，启动器按序号拼成整包再解；它只取 `music / radio / npc / police` 四个资源目录和 `resources.json`、`resources.available.json` 两份清单，里面带的 Veyra 播放器本体不会进 `GameSub`。同一次点击把四套库都装好。
 
 > 2026.12.7 那版是「便携压缩形态」：解压出来只有 `GameSub\.distribution\` 加 `prepare-needed.txt`，还得再展开 1~3 分钟才能变成能读的 sqlite。1.6.7 起启动器仍然认这种形态、会自动展开（不用你点），但旧库基本被 12.8 取代了，没必要特意去下。
 > 判断是不是旧形态：`GameSub\police` 里如果只有一个 `.distribution` 目录和 `prepare-needed.txt`，就是旧形态；展开完会变成约 5 GB、里面出现 `unified.tracks.sqlite`、`unified.postings.packed.npy`。`.distribution` 是以点开头的隐藏目录，资源管理器默认不显示（查看 → 显示 → 隐藏的项目）。
